@@ -53,6 +53,7 @@ function Package {
         ErrorAction = 'SilentlyContinue'
         Path = @(
             "${ProjectRoot}/release/${ProductName}-*-windows-*.zip"
+            "${ProjectRoot}/release/${ProductName}-*-windows-*.exe"
         )
     }
 
@@ -67,6 +68,44 @@ function Package {
     }
     Compress-Archive -Force @CompressArgs
     Log-Group
+
+    Log-Group "Building ${ProductName} installer..."
+    $Iscc = Find-Iscc
+    if ( ! $Iscc ) {
+        Log-Information 'Inno Setup not found, installing it with Chocolatey...'
+        Invoke-External choco install innosetup -y --no-progress
+        $Iscc = Find-Iscc
+    }
+    if ( ! $Iscc ) {
+        throw 'Inno Setup (ISCC.exe) is required to build the installer.'
+    }
+
+    $IsccArgs = @(
+        '/Qp'
+        "/DAppVersion=${ProductVersion}"
+        "/DAppPublisher=$($BuildSpec.author)"
+        "/DAppURL=$($BuildSpec.website)"
+        "/DSourceDir=${ProjectRoot}\release\${Configuration}\${ProductName}"
+        "/DOutputDir=${ProjectRoot}\release"
+        "/DOutputBase=${OutputName}-Installer"
+        "${ProjectRoot}\build-aux\installer-windows.iss"
+    )
+    Invoke-External $Iscc @IsccArgs
+    Log-Group
+}
+
+function Find-Iscc {
+    $Command = Get-Command iscc -ErrorAction SilentlyContinue
+    if ( $Command ) { return $Command.Source }
+    $Candidates = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+        "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+    )
+    foreach ( $Candidate in $Candidates ) {
+        if ( Test-Path $Candidate ) { return $Candidate }
+    }
+    return $null
 }
 
 Package
