@@ -43,6 +43,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <obs-module.h>
 #include <obs.hpp>
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include <obs-nix-platform.h> /* obs_get_nix_platform() for the preview */
+#endif
 
 #include <QCheckBox>
 #include <QComboBox>
