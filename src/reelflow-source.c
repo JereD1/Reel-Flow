@@ -46,8 +46,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #define T_(s) obs_module_text(s)
 
-static const char *media_exts[] = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".ts",
-				   ".m4v", ".mpg", ".mpeg", ".gif", ".wmv", NULL};
+static const char *media_exts[] = {".mp4", ".mkv", ".mov",  ".webm", ".avi", ".flv", ".ts",
+				   ".m4v", ".mpg", ".mpeg", ".gif",  ".wmv", NULL};
 
 enum cd_request {
 	REQ_NONE = 0,
@@ -64,15 +64,15 @@ struct reelflow {
 
 	pthread_mutex_t mutex; /* guards everything below */
 	DARRAY(char *) files;
-	obs_source_t *cur;       /* clip currently shown (or fading in) */
+	obs_source_t *cur; /* clip currently shown (or fading in) */
 	char *cur_path;
-	size_t index;            /* index of cur in files */
+	size_t index; /* index of cur in files */
 	int fade_ms;
 	bool loop;
-	bool stopped;            /* user pressed stop, or playlist finished */
-	bool needs_start;        /* start playlist on next tick */
+	bool stopped;     /* user pressed stop, or playlist finished */
+	bool needs_start; /* start playlist on next tick */
 	enum cd_request request;
-	size_t request_index;    /* target for REQ_SELECT */
+	size_t request_index; /* target for REQ_SELECT */
 	int consecutive_errors;
 
 	volatile bool transitioning;
@@ -180,8 +180,7 @@ static void show_clip(struct reelflow *cd, size_t index, int fade_ms)
 	cd->index = index;
 	cd->stopped = false;
 
-	obs_log(LOG_INFO, "[ReelFlow] playing %zu/%zu: %s (fade %d ms)", index + 1, cd->files.num, path,
-		fade_ms);
+	obs_log(LOG_INFO, "[ReelFlow] playing %zu/%zu: %s (fade %d ms)", index + 1, cd->files.num, path, fade_ms);
 }
 
 static void stop_playback(struct reelflow *cd)
@@ -339,8 +338,7 @@ static void *cd_create(obs_data_t *settings, obs_source_t *source)
 
 	proc_handler_t *ph = obs_source_get_proc_handler(source);
 	proc_handler_add(ph, "void select_index(int index)", proc_select_index, cd);
-	proc_handler_add(ph, "void get_status(out int index, out int count, out string files)", proc_get_status,
-			 cd);
+	proc_handler_add(ph, "void get_status(out int index, out int count, out string files)", proc_get_status, cd);
 
 	cd_update(cd, settings);
 	return cd;
@@ -350,8 +348,8 @@ static void cd_destroy(void *data)
 {
 	struct reelflow *cd = data;
 
-	signal_handler_disconnect(obs_source_get_signal_handler(cd->transition), "transition_stop",
-				  on_transition_stop, cd);
+	signal_handler_disconnect(obs_source_get_signal_handler(cd->transition), "transition_stop", on_transition_stop,
+				  cd);
 	obs_source_remove_active_child(cd->source, cd->transition);
 	obs_transition_clear(cd->transition);
 	obs_source_release(cd->transition);
@@ -385,8 +383,8 @@ static obs_properties_t *cd_get_properties(void *data)
 	dstr_cat(&filter, T_("AllFiles"));
 	dstr_cat(&filter, " (*.*)");
 
-	obs_properties_add_editable_list(props, S_PLAYLIST, T_("Playlist"), OBS_EDITABLE_LIST_TYPE_FILES,
-					 filter.array, NULL);
+	obs_properties_add_editable_list(props, S_PLAYLIST, T_("Playlist"), OBS_EDITABLE_LIST_TYPE_FILES, filter.array,
+					 NULL);
 	dstr_free(&filter);
 
 	obs_property_t *p = obs_properties_add_int_slider(props, S_FADE_MS, T_("FadeDuration"), 0, 10000, 100);
@@ -512,8 +510,16 @@ static uint32_t cd_get_height(void *data)
 	return cd->height;
 }
 
-static bool cd_audio_render(void *data, uint64_t *ts_out, struct obs_source_audio_mix *audio_output,
-			    uint32_t mixers, size_t channels, size_t sample_rate)
+/*
+ * Audio: OBS doesn't allow a composite source to also be an audio source,
+ * and only audio sources get an Audio Mixer entry (volume, monitoring,
+ * filters). So ReelFlow is a plain audio source that supplies its own mix:
+ * each audio tick, OBS renders the private Fade transition first (it is
+ * our child in enum_active_sources), then calls this to take the result
+ * (track 1, already crossfaded) and feed it in as this source's audio.
+ */
+static bool cd_audio_mix(void *data, uint64_t *ts_out, struct audio_output_data *audio_output, size_t channels,
+			 size_t sample_rate)
 {
 	UNUSED_PARAMETER(sample_rate);
 	struct reelflow *cd = data;
@@ -522,18 +528,17 @@ static bool cd_audio_render(void *data, uint64_t *ts_out, struct obs_source_audi
 	if (obs_source_audio_pending(tr))
 		return false;
 
+	uint64_t ts = obs_source_get_audio_timestamp(tr);
+	if (!ts)
+		return false;
+
 	struct obs_source_audio_mix child;
 	obs_source_get_audio_mix(tr, &child);
 
-	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
-		if ((mixers & (1 << mix)) == 0)
-			continue;
-		for (size_t ch = 0; ch < channels; ch++)
-			memcpy(audio_output->output[mix].data[ch], child.output[mix].data[ch],
-			       AUDIO_OUTPUT_FRAMES * sizeof(float));
-	}
+	for (size_t ch = 0; ch < channels; ch++)
+		memcpy(audio_output->data[ch], child.output[0].data[ch], AUDIO_OUTPUT_FRAMES * sizeof(float));
 
-	*ts_out = obs_source_get_audio_timestamp(tr);
+	*ts_out = ts;
 	return true;
 }
 
@@ -632,7 +637,7 @@ static enum obs_media_state cd_get_state(void *data)
 struct obs_source_info reelflow_source_info = {
 	.id = "reelflow_source",
 	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_COMPOSITE | OBS_SOURCE_CONTROLLABLE_MEDIA |
+	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CONTROLLABLE_MEDIA |
 			OBS_SOURCE_DO_NOT_DUPLICATE,
 	.icon_type = OBS_ICON_TYPE_MEDIA,
 	.get_name = cd_get_name,
@@ -645,7 +650,7 @@ struct obs_source_info reelflow_source_info = {
 	.video_render = cd_video_render,
 	.get_width = cd_get_width,
 	.get_height = cd_get_height,
-	.audio_render = cd_audio_render,
+	.audio_mix = cd_audio_mix,
 	.enum_active_sources = cd_enum_sources,
 	.enum_all_sources = cd_enum_sources,
 	.media_play_pause = cd_play_pause,

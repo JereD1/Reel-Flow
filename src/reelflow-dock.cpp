@@ -46,6 +46,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <cstring>
+
 static const char *SOURCE_ID = "reelflow_source";
 static const char *DOCK_ID = "reelflow_dock";
 
@@ -87,7 +89,7 @@ private:
 	QCheckBox *loopCheck;
 	QTimer timer;
 
-	QStringList files;      /* clips of the selected source (folders expanded) */
+	QStringList files; /* clips of the selected source (folders expanded) */
 	int curIndex = -1;
 	QString selectAfterUpdate;
 	bool seeking = false;
@@ -485,8 +487,7 @@ void ReelFlowDock::addFiles(const QStringList &paths)
 	if (paths.isEmpty())
 		return;
 	if (!currentSource()) {
-		QMessageBox::information(this, "ReelFlow",
-					 "Add a \"ReelFlow (Playlist)\" source to a scene first.");
+		QMessageBox::information(this, "ReelFlow", "Add a \"ReelFlow (Playlist)\" source to a scene first.");
 		return;
 	}
 	QStringList entries = readEntries();
