@@ -20,8 +20,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  * ReelFlow dock: a panel inside OBS to control ReelFlow sources.
  *
  * It talks to the source only through public OBS APIs:
- *   - media controls (play/pause, next, previous, stop, seek)
- *   - the source's settings (playlist, fade length, loop)
+ *   - media controls (play, pause, stop, seek)
+ *   - the source's settings (playlist, fade length, loop, and which clips
+ *     are ticked: clip_edits[path].enabled)
  *   - the source's proc handlers "get_status" and "select_index"
  * A timer polls the selected source a few times a second.
  */
@@ -29,6 +30,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <obs.hpp>
+
+#include "reelflow-editor.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -73,7 +76,12 @@ public:
 	explicit ReelFlowDock(QWidget *parent);
 	~ReelFlowDock() override;
 
-	void shutdown() { timer.stop(); }
+	void shutdown()
+	{
+		timer.stop();
+		if (editor)
+			editor->shutdown();
+	}
 
 private:
 	QComboBox *sourceCombo;
@@ -81,15 +89,19 @@ private:
 	QSlider *seek;
 	QLabel *timeLabel;
 	QPushButton *playBtn;
+	QPushButton *pauseBtn;
 	QListWidget *list;
 	QPushButton *removeBtn;
 	QPushButton *upBtn;
 	QPushButton *downBtn;
 	QSpinBox *fadeSpin;
 	QCheckBox *loopCheck;
+	QPushButton *editBtn;
+	ReelFlowEditor *editor = nullptr;
 	QTimer timer;
 
-	QStringList files; /* clips of the selected source (folders expanded) */
+	QStringList files;   /* clips of the selected source (folders expanded) */
+	QList<bool> enabled; /* tick state of each clip */
 	int curIndex = -1;
 	QString selectAfterUpdate;
 	bool seeking = false;
@@ -109,6 +121,10 @@ private:
 	void addFiles(const QStringList &paths);
 	void removeSelected();
 	void moveSelected(int delta);
+	QList<bool> readEnabled(const QStringList &paths);
+	void setEnabled(const QString &path, bool on);
+	void openEditor(int row);
+	void play();
 };
 
 ReelFlowDock::ReelFlowDock(QWidget *parent) : QWidget(parent)
@@ -138,17 +154,17 @@ ReelFlowDock::ReelFlowDock(QWidget *parent) : QWidget(parent)
 
 	/* Transport */
 	auto *transport = new QHBoxLayout();
-	auto *prevBtn = new QPushButton("Prev", this);
 	playBtn = new QPushButton("Play", this);
-	auto *nextBtn = new QPushButton("Next", this);
+	playBtn->setToolTip("Play from the selected clip (or resume)");
+	pauseBtn = new QPushButton("Pause", this);
 	auto *stopBtn = new QPushButton("Stop", this);
-	for (QPushButton *b : {prevBtn, playBtn, nextBtn, stopBtn})
+	for (QPushButton *b : {playBtn, pauseBtn, stopBtn})
 		transport->addWidget(b);
 	root->addLayout(transport);
 
 	/* Playlist */
 	list = new QListWidget(this);
-	list->setToolTip("Double-click a clip to blend into it");
+	list->setToolTip("Tick the clips to play; unticked clips are skipped.\nDouble-click a clip to edit it.");
 	root->addWidget(list, 1);
 
 	auto *editRow = new QHBoxLayout();
@@ -160,6 +176,10 @@ ReelFlowDock::ReelFlowDock(QWidget *parent) : QWidget(parent)
 	for (QPushButton *b : {addFilesBtn, addFolderBtn, removeBtn, upBtn, downBtn})
 		editRow->addWidget(b);
 	root->addLayout(editRow);
+
+	editBtn = new QPushButton("Edit clip...", this);
+	editBtn->setToolTip("Open the timeline editor for the selected clip (or the one playing)");
+	root->addWidget(editBtn);
 
 	/* Blend + loop */
 	auto *fadeRow = new QHBoxLayout();
@@ -183,24 +203,14 @@ ReelFlowDock::ReelFlowDock(QWidget *parent) : QWidget(parent)
 		poll();
 	});
 
-	connect(prevBtn, &QPushButton::clicked, this, [this]() {
-		if (auto src = currentSource())
-			obs_source_media_previous(src);
-	});
-	connect(nextBtn, &QPushButton::clicked, this, [this]() {
-		if (auto src = currentSource())
-			obs_source_media_next(src);
-	});
 	connect(stopBtn, &QPushButton::clicked, this, [this]() {
 		if (auto src = currentSource())
 			obs_source_media_stop(src);
 	});
-	connect(playBtn, &QPushButton::clicked, this, [this]() {
-		auto src = currentSource();
-		if (!src)
-			return;
-		bool playing = obs_source_media_get_state(src) == OBS_MEDIA_STATE_PLAYING;
-		obs_source_media_play_pause(src, playing);
+	connect(playBtn, &QPushButton::clicked, this, [this]() { play(); });
+	connect(pauseBtn, &QPushButton::clicked, this, [this]() {
+		if (auto src = currentSource())
+			obs_source_media_play_pause(src, true);
 	});
 
 	connect(seek, &QSlider::sliderPressed, this, [this]() { seeking = true; });
@@ -210,15 +220,16 @@ ReelFlowDock::ReelFlowDock(QWidget *parent) : QWidget(parent)
 			obs_source_media_set_time(src, seek->value());
 	});
 
-	connect(list, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
-		auto src = currentSource();
-		if (!src)
+	connect(list, &QListWidget::itemDoubleClicked, this,
+		[this](QListWidgetItem *item) { openEditor(list->row(item)); });
+	connect(list, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
+		int row = list->row(item);
+		if (row < 0 || row >= files.size())
 			return;
-		calldata_t cd;
-		calldata_init(&cd);
-		calldata_set_int(&cd, "index", list->row(item));
-		proc_handler_call(obs_source_get_proc_handler(src), "select_index", &cd);
-		calldata_free(&cd);
+		bool on = item->checkState() == Qt::Checked;
+		if (row < enabled.size())
+			enabled[row] = on;
+		setEnabled(files[row], on);
 	});
 	connect(list, &QListWidget::currentRowChanged, this, [this](int) { updateButtons(); });
 
@@ -237,6 +248,10 @@ ReelFlowDock::ReelFlowDock(QWidget *parent) : QWidget(parent)
 		for (const QString &n : names)
 			paths << d.absoluteFilePath(n);
 		addFiles(paths);
+	});
+	connect(editBtn, &QPushButton::clicked, this, [this]() {
+		int row = list->currentRow();
+		openEditor(row >= 0 && row < files.size() ? row : curIndex);
 	});
 	connect(removeBtn, &QPushButton::clicked, this, [this]() { removeSelected(); });
 	connect(upBtn, &QPushButton::clicked, this, [this]() { moveSelected(-1); });
@@ -337,7 +352,8 @@ void ReelFlowDock::poll()
 		nowPlaying->setText("Nothing playing");
 		timeLabel->setText("0:00 / 0:00");
 		seek->setRange(0, 0);
-		playBtn->setText("Play");
+		pauseBtn->setEnabled(false);
+		playBtn->setEnabled(false);
 		if (!files.isEmpty()) {
 			files.clear();
 			curIndex = -1;
@@ -356,9 +372,12 @@ void ReelFlowDock::poll()
 	QStringList newFiles = (f && *f) ? QString::fromUtf8(f).split('\n') : QStringList();
 	calldata_free(&cd);
 
-	if (newFiles != files || index != curIndex) {
+	QList<bool> newEnabled = readEnabled(newFiles);
+
+	if (newFiles != files || index != curIndex || newEnabled != enabled) {
 		bool filesChanged = newFiles != files;
 		files = newFiles;
+		enabled = newEnabled;
 		curIndex = index;
 		rebuildList();
 		if (filesChanged && !selectAfterUpdate.isEmpty()) {
@@ -386,7 +405,8 @@ void ReelFlowDock::poll()
 	}
 
 	enum obs_media_state state = obs_source_media_get_state(src);
-	playBtn->setText(state == OBS_MEDIA_STATE_PLAYING ? "Pause" : "Play");
+	pauseBtn->setEnabled(state == OBS_MEDIA_STATE_PLAYING);
+	playBtn->setEnabled(!files.isEmpty());
 
 	/* Pick up changes made in the source's Properties window */
 	if (tickCount % 5 == 0 && !fadeSpin->hasFocus())
@@ -402,6 +422,10 @@ void ReelFlowDock::rebuildList()
 		QString name = QFileInfo(files[i]).fileName();
 		auto *item = new QListWidgetItem((i == curIndex ? "▶  " : "     ") + name, list);
 		item->setToolTip(files[i]);
+		item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+		item->setCheckState(i >= enabled.size() || enabled[i] ? Qt::Checked : Qt::Unchecked);
+		if (i < enabled.size() && !enabled[i])
+			item->setForeground(palette().color(QPalette::Disabled, QPalette::Text));
 		if (i == curIndex) {
 			QFont font = item->font();
 			font.setBold(true);
@@ -522,6 +546,81 @@ void ReelFlowDock::moveSelected(int delta)
 	entries.swapItemsAt(idx, to);
 	selectAfterUpdate = files[row];
 	writeEntries(entries);
+}
+
+/* Tick state of each clip: clip_edits[path].enabled (default: ticked). */
+QList<bool> ReelFlowDock::readEnabled(const QStringList &paths)
+{
+	QList<bool> out;
+	auto src = currentSource();
+	OBSDataAutoRelease s = src ? obs_source_get_settings(src) : nullptr;
+	OBSDataAutoRelease edits = s ? obs_data_get_obj(s, "clip_edits") : nullptr;
+	for (const QString &p : paths) {
+		OBSDataAutoRelease e = edits ? obs_data_get_obj(edits, p.toUtf8().constData()) : nullptr;
+		out << (!e || !obs_data_has_user_value(e, "enabled") || obs_data_get_bool(e, "enabled"));
+	}
+	return out;
+}
+
+void ReelFlowDock::setEnabled(const QString &path, bool on)
+{
+	auto src = currentSource();
+	if (!src)
+		return;
+	QByteArray key = path.toUtf8();
+	OBSDataAutoRelease s = obs_source_get_settings(src);
+	OBSDataAutoRelease old = obs_data_get_obj(s, "clip_edits");
+	OBSDataAutoRelease edits = obs_data_create();
+	if (old)
+		obs_data_apply(edits, old);
+	OBSDataAutoRelease oldEntry = old ? obs_data_get_obj(old, key.constData()) : nullptr;
+	OBSDataAutoRelease entry = obs_data_create();
+	if (oldEntry)
+		obs_data_apply(entry, oldEntry);
+	obs_data_set_bool(entry, "enabled", on);
+	obs_data_set_obj(edits, key.constData(), entry);
+
+	OBSDataAutoRelease upd = obs_data_create();
+	obs_data_set_obj(upd, "clip_edits", edits);
+	obs_source_update(src, upd);
+}
+
+void ReelFlowDock::openEditor(int row)
+{
+	if (row < 0 || row >= files.size()) {
+		QMessageBox::information(this, "ReelFlow", "Add a clip to the playlist first.");
+		return;
+	}
+	if (!editor)
+		editor = new ReelFlowEditor(window());
+	editor->editClip(sourceCombo->currentText(), files[row]);
+}
+
+/* Play: resume if paused; otherwise start from the selected clip (if it is
+ * ticked and not already the one playing), else from the first ticked one. */
+void ReelFlowDock::play()
+{
+	auto src = currentSource();
+	if (!src)
+		return;
+	enum obs_media_state state = obs_source_media_get_state(src);
+	int row = list->currentRow();
+	bool rowOk = row >= 0 && row < files.size() && (row >= enabled.size() || enabled[row]);
+
+	if (rowOk && row != curIndex) {
+		calldata_t cd;
+		calldata_init(&cd);
+		calldata_set_int(&cd, "index", row);
+		proc_handler_call(obs_source_get_proc_handler(src), "select_index", &cd);
+		calldata_free(&cd);
+		if (state == OBS_MEDIA_STATE_PAUSED)
+			obs_source_media_play_pause(src, false);
+		return;
+	}
+	if (state == OBS_MEDIA_STATE_ENDED)
+		obs_source_media_restart(src);
+	else
+		obs_source_media_play_pause(src, false);
 }
 
 /* ------------------------------------------------------------------------- */

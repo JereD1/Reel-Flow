@@ -22,10 +22,12 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  *
  * How it works:
  *   - The source owns a private "fade_transition" (OBS's built-in Fade).
- *   - Each clip is a private "ffmpeg_source" (OBS's built-in Media Source).
- *   - When the current clip gets within `fade_ms` of its end, the next clip
- *     is created and the transition fades the picture from the current clip
- *     to it.
+ *   - Each clip is a private "reelflow_clip" (reelflow-clip.c): ReelFlow's
+ *     own player, which applies the clip's trim, slow-motion and zoom.
+ *   - A little before the current clip reaches its blend point, the next
+ *     enabled clip is opened paused at its In point. When it is ready and
+ *     the blend point arrives, it starts playing and the transition fades
+ *     the picture from the current clip to it.
  *   - Sound: each clip's decoded audio is captured (audio capture callback)
  *     and re-output as this source's own audio. During a blend the outgoing
  *     clip's audio is faded out and mixed into the incoming clip's audio
@@ -43,6 +45,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <util/threading.h>
 #include <plugin-support.h>
 
+#include "reelflow-clip.h"
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +54,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define S_PLAYLIST "playlist"
 #define S_FADE_MS "fade_ms"
 #define S_LOOP "loop"
+#define S_CLIP_EDITS "clip_edits" /* object: clip path -> {in, out, fade, enabled, markers} */
+
+/* Open the next clip this long before it is needed. */
+#define PRELOAD_MS 2000
 
 #define T_(s) obs_module_text(s)
 
@@ -71,9 +79,14 @@ struct reelflow {
 
 	pthread_mutex_t mutex; /* guards everything below */
 	DARRAY(char *) files;
-	obs_source_t *cur; /* clip currently shown (or fading in) */
+	DARRAY(struct rf_edit) edits; /* same order as files */
+	obs_source_t *cur;            /* clip currently shown (or fading in) */
 	char *cur_path;
-	size_t index; /* index of cur in files */
+	size_t index;          /* index of cur in files */
+	obs_source_t *pending; /* next clip, opening paused at its In point */
+	size_t pending_index;
+	bool pending_now; /* switch to pending as soon as it is ready */
+	int pending_fade;
 	int fade_ms;
 	bool loop;
 	bool stopped;     /* user pressed stop, or playlist finished */
@@ -121,6 +134,7 @@ static void free_files(struct reelflow *cd)
 	for (size_t i = 0; i < cd->files.num; i++)
 		bfree(cd->files.array[i]);
 	da_free(cd->files);
+	da_free(cd->edits);
 }
 
 static void add_path(struct reelflow *cd, const char *path)
@@ -152,20 +166,25 @@ static void add_path(struct reelflow *cd, const char *path)
 	da_free(found);
 }
 
-static obs_source_t *create_clip(const char *path)
+static const struct rf_edit *get_edit(struct reelflow *cd, size_t index)
 {
-	obs_data_t *s = obs_data_create();
-	obs_data_set_bool(s, "is_local_file", true);
-	obs_data_set_string(s, "local_file", path);
-	obs_data_set_bool(s, "looping", false);
-	obs_data_set_bool(s, "restart_on_activate", false);
-	obs_data_set_bool(s, "close_when_inactive", false);
-	obs_data_set_bool(s, "clear_on_media_end", false); /* hold last frame during fade */
-	obs_data_set_bool(s, "hw_decode", true);
+	static struct rf_edit none;
+	if (index < cd->edits.num)
+		return &cd->edits.array[index];
+	rf_edit_init(&none);
+	return &none;
+}
 
-	obs_source_t *clip = obs_source_create_private("ffmpeg_source", "reelflow-clip", s);
-	obs_data_release(s);
-	return clip;
+static bool clip_enabled(struct reelflow *cd, size_t index)
+{
+	return index < cd->files.num && get_edit(cd, index)->enabled;
+}
+
+/* How long clip `index` blends into the next one. */
+static int fade_for(struct reelflow *cd, size_t index)
+{
+	const struct rf_edit *e = get_edit(cd, index);
+	return e->fade_ms >= 0 ? e->fade_ms : cd->fade_ms;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -286,14 +305,34 @@ static void drop_lead_audio(struct reelflow *cd)
 /* ------------------------------------------------------------------------- */
 /* Playback                                                                  */
 
-/* Must be called with cd->mutex held, from the graphics thread. */
-static void show_clip(struct reelflow *cd, size_t index, int fade_ms)
+static void drop_pending(struct reelflow *cd)
 {
+	obs_source_release(cd->pending);
+	cd->pending = NULL;
+	cd->pending_now = false;
+}
+
+/* Open clip `index` paused at its In point, ready to be shown.
+ * Must be called with cd->mutex held. */
+static void prepare_clip(struct reelflow *cd, size_t index)
+{
+	if (cd->pending && cd->pending_index == index)
+		return;
+	drop_pending(cd);
 	if (index >= cd->files.num)
 		return;
+	cd->pending = rf_clip_create(cd->files.array[index], get_edit(cd, index), true);
+	cd->pending_index = index;
+}
 
-	const char *path = cd->files.array[index];
-	obs_source_t *next = create_clip(path);
+/* Start the pending clip and blend into it. Must be called with cd->mutex
+ * held, from the graphics thread, once rf_clip_ready(cd->pending). */
+static void show_pending(struct reelflow *cd, int fade_ms)
+{
+	obs_source_t *next = cd->pending;
+	size_t index = cd->pending_index;
+	cd->pending = NULL;
+	cd->pending_now = false;
 	if (!next)
 		return;
 
@@ -302,6 +341,7 @@ static void show_clip(struct reelflow *cd, size_t index, int fade_ms)
 	/* A blend still running from before ends now. */
 	drop_outgoing_audio(cd);
 	obs_source_add_audio_capture_callback(next, clip_audio_cb, cd);
+	rf_clip_play(next, true);
 
 	if (fade) {
 		os_atomic_set_bool(&cd->transitioning, true);
@@ -333,32 +373,73 @@ static void show_clip(struct reelflow *cd, size_t index, int fade_ms)
 	}
 	cd->cur = next;
 	bfree(cd->cur_path);
-	cd->cur_path = bstrdup(path);
+	cd->cur_path = bstrdup(cd->files.array[index]);
 	cd->index = index;
 	cd->stopped = false;
 
-	obs_log(LOG_INFO, "[ReelFlow] playing %zu/%zu: %s (fade %d ms)", index + 1, cd->files.num, path, fade_ms);
+	obs_log(LOG_INFO, "[ReelFlow] playing %zu/%zu: %s (fade %d ms)", index + 1, cd->files.num, cd->cur_path,
+		fade_ms);
+}
+
+/* Jump to clip `index`: open it and blend in as soon as it is ready. */
+static void select_clip(struct reelflow *cd, size_t index)
+{
+	if (index >= cd->files.num)
+		return;
+	prepare_clip(cd, index);
+	cd->pending_now = true;
+	cd->pending_fade = cd->cur ? fade_for(cd, cd->index) : 0;
 }
 
 static void stop_playback(struct reelflow *cd)
 {
+	drop_pending(cd);
 	drop_outgoing_audio(cd);
 	drop_lead_audio(cd);
 	obs_transition_set(cd->transition, NULL);
 	obs_source_release(cd->cur);
 	cd->cur = NULL;
+	bfree(cd->cur_path);
+	cd->cur_path = NULL;
 	cd->stopped = true;
 }
 
-/* Index of the clip after cur, or SIZE_MAX if the playlist is finished. */
+/* First enabled clip at or after `from` (wrapping if `wrap`), or SIZE_MAX. */
+static size_t find_enabled(struct reelflow *cd, size_t from, bool wrap)
+{
+	size_t n = cd->files.num;
+	for (size_t k = 0; k < n; k++) {
+		size_t i = from + k;
+		if (i >= n) {
+			if (!wrap)
+				return SIZE_MAX;
+			i -= n;
+		}
+		if (clip_enabled(cd, i))
+			return i;
+	}
+	return SIZE_MAX;
+}
+
+/* Index of the enabled clip after cur, or SIZE_MAX if the playlist is finished. */
 static size_t next_index(struct reelflow *cd)
 {
 	if (!cd->files.num)
 		return SIZE_MAX;
-	size_t n = cd->index + 1;
-	if (n >= cd->files.num)
-		n = cd->loop ? 0 : SIZE_MAX;
-	return n;
+	size_t from = cd->index < cd->files.num ? cd->index + 1 : 0;
+	return find_enabled(cd, from, cd->loop);
+}
+
+static size_t prev_index(struct reelflow *cd)
+{
+	size_t n = cd->files.num;
+	for (size_t k = 1; k <= n; k++) {
+		size_t base = cd->index < n ? cd->index : 0;
+		size_t i = (base + n * 2 - k) % n;
+		if (clip_enabled(cd, i))
+			return i;
+	}
+	return SIZE_MAX;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -410,6 +491,15 @@ static void cd_update(void *data, obs_data_t *settings)
 	}
 	obs_data_array_release(arr);
 
+	obs_data_t *edits = obs_data_get_obj(settings, S_CLIP_EDITS);
+	da_resize(cd->edits, cd->files.num);
+	for (size_t i = 0; i < cd->files.num; i++) {
+		obs_data_t *obj = edits ? obs_data_get_obj(edits, cd->files.array[i]) : NULL;
+		rf_edit_from_data(&cd->edits.array[i], obj);
+		obs_data_release(obj);
+	}
+	obs_data_release(edits);
+
 	/* Keep playing the current clip if it is still in the list; just fix
 	 * up its position so "next" continues from the right place. */
 	bool found = false;
@@ -423,9 +513,24 @@ static void cd_update(void *data, obs_data_t *settings)
 		}
 	}
 	if (!found)
-		cd->index = SIZE_MAX; /* next clip will be index 0 */
+		cd->index = SIZE_MAX; /* next clip will be the first enabled one */
+	else if (cd->cur)
+		rf_clip_set_edit(cd->cur, get_edit(cd, cd->index)); /* new zooms/slow-mo apply now */
 
-	if (!cd->cur && cd->files.num)
+	/* The clip we had lined up may have been edited, moved or unticked:
+	 * drop it; the tick opens the right one again with the new edits. */
+	if (cd->pending) {
+		bool now = cd->pending_now;
+		size_t idx = cd->pending_index;
+		drop_pending(cd);
+		if (now && idx < cd->files.num)
+			select_clip(cd, idx);
+	}
+
+	/* Auto-start when the source is created (or gets its first clips), but
+	 * never restart after the user pressed Stop: saving an edit also comes
+	 * through here. */
+	if (!cd->cur && !cd->stopped && cd->files.num)
 		cd->needs_start = true;
 	cd->consecutive_errors = 0;
 
@@ -514,6 +619,7 @@ static void cd_destroy(void *data)
 	obs_source_remove_active_child(cd->source, cd->transition);
 	obs_transition_clear(cd->transition);
 	obs_source_release(cd->transition);
+	drop_pending(cd);
 	drop_outgoing_audio(cd);
 	drop_lead_audio(cd);
 	obs_source_release(cd->cur);
@@ -586,79 +692,120 @@ static void cd_video_tick(void *data, float seconds)
 	case REQ_STOP:
 		stop_playback(cd);
 		goto unlock;
-	case REQ_RESTART:
-		if (cd->files.num)
-			show_clip(cd, cd->index < cd->files.num ? cd->index : 0, 0);
-		goto unlock;
+	case REQ_RESTART: {
+		/* Finished playlist: start over from the top. */
+		size_t n = (cd->index < cd->files.num && !cd->stopped) ? cd->index : find_enabled(cd, 0, true);
+		if (n != SIZE_MAX)
+			select_clip(cd, n);
+		break;
+	}
 	case REQ_NEXT: {
-		size_t n = cd->index + 1 < cd->files.num ? cd->index + 1 : 0;
-		show_clip(cd, n, cd->cur ? cd->fade_ms : 0);
-		goto unlock;
+		size_t n = find_enabled(cd, cd->index < cd->files.num ? cd->index + 1 : 0, true);
+		if (n != SIZE_MAX)
+			select_clip(cd, n);
+		break;
 	}
 	case REQ_PREV: {
-		size_t n = (cd->index == 0 || cd->index >= cd->files.num) ? cd->files.num - 1 : cd->index - 1;
-		if (cd->files.num)
-			show_clip(cd, n, cd->cur ? cd->fade_ms : 0);
-		goto unlock;
+		size_t n = prev_index(cd);
+		if (n != SIZE_MAX)
+			select_clip(cd, n);
+		break;
 	}
 	case REQ_SELECT:
-		if (cd->request_index < cd->files.num)
-			show_clip(cd, cd->request_index, cd->cur ? cd->fade_ms : 0);
-		goto unlock;
+		select_clip(cd, cd->request_index);
+		break;
 	case REQ_NONE:
 		break;
 	}
 
-	if (!cd->cur) {
-		if (cd->needs_start && cd->files.num) {
-			cd->needs_start = false;
-			show_clip(cd, 0, 0);
+	if (!cd->cur && !cd->pending && cd->needs_start) {
+		cd->needs_start = false;
+		size_t n = find_enabled(cd, 0, false);
+		if (n != SIZE_MAX)
+			select_clip(cd, n);
+	}
+
+	/* A clip we asked for: show it the moment it is ready. */
+	if (cd->pending && cd->pending_now) {
+		if (rf_clip_failed(cd->pending)) {
+			obs_log(LOG_WARNING, "[ReelFlow] can't play %s", cd->files.array[cd->pending_index]);
+			size_t failed = cd->pending_index;
+			drop_pending(cd);
+			if (++cd->consecutive_errors < (int)cd->files.num) {
+				size_t n = find_enabled(cd, failed + 1, cd->loop);
+				if (n != SIZE_MAX && n != failed)
+					select_clip(cd, n);
+			}
+		} else if (rf_clip_ready(cd->pending) && !os_atomic_load_bool(&cd->transitioning)) {
+			cd->consecutive_errors = 0;
+			show_pending(cd, cd->pending_fade);
 		}
 		goto unlock;
 	}
+
+	if (!cd->cur)
+		goto unlock;
 
 	enum obs_media_state state = obs_source_media_get_state(cd->cur);
-
 	if (state == OBS_MEDIA_STATE_ERROR) {
-		/* Bad or missing file: skip it with a cut, but give up if the
-		 * whole playlist is failing. */
-		if (++cd->consecutive_errors >= (int)cd->files.num) {
-			obs_log(LOG_WARNING, "[ReelFlow] every clip failed to open; stopping");
-			stop_playback(cd);
-			goto unlock;
-		}
 		size_t n = next_index(cd);
-		if (n == SIZE_MAX)
+		if (n == SIZE_MAX || ++cd->consecutive_errors >= (int)cd->files.num) {
 			stop_playback(cd);
-		else
-			show_clip(cd, n, 0);
+		} else {
+			select_clip(cd, n);
+			cd->pending_fade = 0;
+		}
 		goto unlock;
 	}
-
-	if (state == OBS_MEDIA_STATE_PLAYING)
-		cd->consecutive_errors = 0;
+	if (state == OBS_MEDIA_STATE_PAUSED)
+		goto unlock; /* nothing moves while paused */
 
 	/* Don't start another fade while one is still running. */
 	if (os_atomic_load_bool(&cd->transitioning))
 		goto unlock;
 
+	const struct rf_edit *e = get_edit(cd, cd->index);
 	int64_t duration = obs_source_media_get_duration(cd->cur);
 	int64_t time = obs_source_media_get_time(cd->cur);
+
+	/* Trimmed end: the clip "ends" at its Out point. */
+	int64_t end = duration;
+	if (e->out_ms > 0 && (end <= 0 || e->out_ms < end))
+		end = e->out_ms;
 	bool ended = state == OBS_MEDIA_STATE_ENDED;
 
-	int64_t fade = cd->fade_ms;
-	if (duration > 0 && fade > duration / 2)
-		fade = duration / 2; /* short clips: never fade for more than half */
+	int64_t fade = fade_for(cd, cd->index);
+	int64_t length = end - e->in_ms;
+	if (length > 0 && fade > length / 2)
+		fade = length / 2; /* short clips: never fade for more than half */
 
-	bool near_end = state == OBS_MEDIA_STATE_PLAYING && duration > 0 && time > 0 && duration - time <= fade;
+	/* Media time left. Slow motion stretches it, but blending a little
+	 * early only matters in slowed tails, so this is close enough. */
+	int64_t left = end > 0 ? end - time : INT64_MAX;
 
-	if (near_end || ended) {
-		size_t n = next_index(cd);
-		if (n == SIZE_MAX) {
-			if (ended)
-				cd->stopped = true; /* hold the last frame */
-		} else {
-			show_clip(cd, n, ended ? 0 : (int)fade);
+	size_t n = next_index(cd);
+	if (n == SIZE_MAX) {
+		if (ended)
+			cd->stopped = true; /* playlist finished: hold the last frame */
+		goto unlock;
+	}
+
+	/* Open the next clip ahead of time so the blend starts on cue. */
+	if (ended || left <= fade + PRELOAD_MS)
+		prepare_clip(cd, n);
+
+	if (ended || left <= fade) {
+		if (cd->pending && rf_clip_ready(cd->pending)) {
+			show_pending(cd, ended ? 0 : (int)fade);
+		} else if (cd->pending && rf_clip_failed(cd->pending)) {
+			/* skip it: try the one after on the next tick */
+			size_t bad = cd->pending_index;
+			drop_pending(cd);
+			size_t after = find_enabled(cd, bad + 1, cd->loop);
+			if (after != SIZE_MAX && after != bad) {
+				select_clip(cd, after);
+				cd->pending_fade = ended ? 0 : (int)fade;
+			}
 		}
 	}
 
@@ -706,8 +853,6 @@ static void set_request(struct reelflow *cd, enum cd_request req)
 {
 	pthread_mutex_lock(&cd->mutex);
 	cd->request = req;
-	if (req != REQ_STOP && !cd->cur)
-		cd->needs_start = true;
 	pthread_mutex_unlock(&cd->mutex);
 }
 
@@ -719,7 +864,10 @@ static void cd_play_pause(void *data, bool pause)
 		obs_source_media_play_pause(cur, pause);
 		obs_source_release(cur);
 	} else if (!pause) {
-		set_request(cd, REQ_RESTART);
+		pthread_mutex_lock(&cd->mutex);
+		cd->index = SIZE_MAX;
+		cd->needs_start = true;
+		pthread_mutex_unlock(&cd->mutex);
 	}
 }
 
