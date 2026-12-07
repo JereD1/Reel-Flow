@@ -69,6 +69,26 @@ function Package {
     Compress-Archive -Force @CompressArgs
     Log-Group
 
+    # Portable OBS installs load plugins from <OBS folder>\obs-plugins\64bit
+    # and <OBS folder>\data\obs-plugins\<name>, so this zip is extracted
+    # straight into the OBS folder.
+    Log-Group "Archiving ${ProductName} for portable OBS..."
+    $PluginRoot = "${ProjectRoot}/release/${Configuration}/${ProductName}"
+    $PortableRoot = "${ProjectRoot}/release/portable"
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $PortableRoot
+    New-Item -ItemType Directory -Force "${PortableRoot}/obs-plugins/64bit", "${PortableRoot}/data/obs-plugins/${ProductName}" | Out-Null
+    Copy-Item -Path "${PluginRoot}/bin/64bit/*" -Destination "${PortableRoot}/obs-plugins/64bit" -Recurse
+    Copy-Item -Path "${PluginRoot}/data/*" -Destination "${PortableRoot}/data/obs-plugins/${ProductName}" -Recurse
+    $PortableArgs = @{
+        Path = (Get-ChildItem -Path $PortableRoot).FullName
+        CompressionLevel = 'Optimal'
+        DestinationPath = "${ProjectRoot}/release/${OutputName}-Portable.zip"
+        Verbose = ($Env:CI -ne $null)
+    }
+    Compress-Archive -Force @PortableArgs
+    Remove-Item -Recurse -Force $PortableRoot
+    Log-Group
+
     Log-Group "Building ${ProductName} installer..."
     $Iscc = Find-Iscc
     if ( ! $Iscc ) {
