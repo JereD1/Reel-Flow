@@ -24,19 +24,26 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  *   - The source owns a private "fade_transition" (OBS's built-in Fade).
  *   - Each clip is a private "ffmpeg_source" (OBS's built-in Media Source).
  *   - When the current clip gets within `fade_ms` of its end, the next clip
- *     is created and the transition fades from the current clip to it. The
- *     transition handles both the picture and the sound crossfade.
+ *     is created and the transition fades the picture from the current clip
+ *     to it.
+ *   - Sound: each clip's decoded audio is captured (audio capture callback)
+ *     and re-output as this source's own audio. During a blend the outgoing
+ *     clip's audio is faded out and mixed into the incoming clip's audio
+ *     (equal-power curve). Doing it this way makes ReelFlow behave like a
+ *     normal Media Source: Audio Mixer entry, monitoring, filters, tracks.
  *   - All playlist switching happens in video_tick (graphics thread). UI
  *     callbacks (media controls, settings) only set requests under a mutex.
  */
 
 #include <obs-module.h>
 #include <util/darray.h>
+#include <util/deque.h>
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h>
 #include <plugin-support.h>
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -76,6 +83,16 @@ struct reelflow {
 	int consecutive_errors;
 
 	volatile bool transitioning;
+
+	/* audio (guarded by audio_mutex; never call into OBS's audio capture
+	 * add/remove functions while holding it) */
+	pthread_mutex_t audio_mutex;
+	obs_source_t *a_lead;                      /* clip whose audio is output (ref held via cur) */
+	obs_source_t *a_out;                       /* clip fading out (we hold this ref) */
+	uint64_t fade_start, fade_end;             /* os_gettime_ns() */
+	struct deque out_fifo[MAX_AUDIO_CHANNELS]; /* faded-out samples waiting to be mixed */
+	DARRAY(float) mixbuf[MAX_AUDIO_CHANNELS];
+	DARRAY(float) tmpbuf;
 	uint32_t width, height;
 };
 
@@ -151,6 +168,124 @@ static obs_source_t *create_clip(const char *path)
 	return clip;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Audio                                                                     */
+
+#define HALF_PI 1.57079632679f
+
+static void clear_fifo(struct reelflow *cd)
+{
+	for (size_t ch = 0; ch < MAX_AUDIO_CHANNELS; ch++)
+		deque_free(&cd->out_fifo[ch]);
+}
+
+/* Called from each clip's media thread with its decoded audio, already in
+ * OBS's output format (float planar, output sample rate and channels). */
+static void clip_audio_cb(void *param, obs_source_t *src, const struct audio_data *ad, bool muted)
+{
+	UNUSED_PARAMETER(muted);
+	struct reelflow *cd = param;
+	audio_t *audio = obs_get_audio();
+	size_t channels = audio_output_get_channels(audio);
+	uint32_t rate = audio_output_get_sample_rate(audio);
+	uint32_t frames = ad->frames;
+
+	if (!frames || channels > MAX_AUDIO_CHANNELS)
+		return;
+
+	pthread_mutex_lock(&cd->audio_mutex);
+
+	uint64_t now = os_gettime_ns();
+	bool fading = cd->a_out != NULL;
+	float t = 1.0f;
+	if (fading && cd->fade_end > cd->fade_start) {
+		t = now <= cd->fade_start
+			    ? 0.0f
+			    : (float)((double)(now - cd->fade_start) / (double)(cd->fade_end - cd->fade_start));
+		if (t > 1.0f)
+			t = 1.0f;
+	}
+
+	if (fading && src == cd->a_out) {
+		/* Outgoing clip: fade out and queue for mixing. */
+		float g = cosf(t * HALF_PI);
+		da_resize(cd->tmpbuf, frames);
+		for (size_t ch = 0; ch < channels; ch++) {
+			const float *in = (const float *)ad->data[ch];
+			for (uint32_t i = 0; i < frames; i++)
+				cd->tmpbuf.array[i] = in ? in[i] * g : 0.0f;
+			deque_push_back(&cd->out_fifo[ch], cd->tmpbuf.array, frames * sizeof(float));
+
+			/* never let it lag behind by more than half a second */
+			size_t max = (rate / 2) * sizeof(float);
+			if (cd->out_fifo[ch].size > max)
+				deque_pop_front(&cd->out_fifo[ch], NULL, cd->out_fifo[ch].size - max);
+		}
+
+	} else if (src == cd->a_lead) {
+		/* Current clip: fade in (if blending), mix in the outgoing clip,
+		 * and output as ReelFlow's audio. */
+		float g = fading ? sinf(t * HALF_PI) : 1.0f;
+		size_t avail = fading ? cd->out_fifo[0].size / sizeof(float) : 0;
+		size_t take = avail < frames ? avail : frames;
+
+		struct obs_source_audio out = {0};
+		da_resize(cd->tmpbuf, frames);
+		for (size_t ch = 0; ch < channels; ch++) {
+			da_resize(cd->mixbuf[ch], frames);
+			float *m = cd->mixbuf[ch].array;
+			const float *in = (const float *)ad->data[ch];
+			for (uint32_t i = 0; i < frames; i++)
+				m[i] = in ? in[i] * g : 0.0f;
+
+			if (take) {
+				deque_pop_front(&cd->out_fifo[ch], cd->tmpbuf.array, take * sizeof(float));
+				for (size_t i = 0; i < take; i++)
+					m[i] += cd->tmpbuf.array[i];
+			}
+
+			out.data[ch] = (const uint8_t *)m;
+		}
+
+		out.frames = frames;
+		out.speakers = (enum speaker_layout)channels;
+		out.format = AUDIO_FORMAT_FLOAT_PLANAR;
+		out.samples_per_sec = rate;
+		out.timestamp = ad->timestamp;
+		obs_source_output_audio(cd->source, &out);
+	}
+
+	pthread_mutex_unlock(&cd->audio_mutex);
+}
+
+/* End any audio fade-out in progress. audio_mutex must NOT be held. */
+static void drop_outgoing_audio(struct reelflow *cd)
+{
+	pthread_mutex_lock(&cd->audio_mutex);
+	obs_source_t *out = cd->a_out;
+	cd->a_out = NULL;
+	clear_fifo(cd);
+	pthread_mutex_unlock(&cd->audio_mutex);
+
+	if (out) {
+		obs_source_remove_audio_capture_callback(out, clip_audio_cb, cd);
+		obs_source_release(out);
+	}
+}
+
+/* Stop outputting audio from the current clip. audio_mutex must NOT be held. */
+static void drop_lead_audio(struct reelflow *cd)
+{
+	pthread_mutex_lock(&cd->audio_mutex);
+	cd->a_lead = NULL;
+	pthread_mutex_unlock(&cd->audio_mutex);
+	if (cd->cur)
+		obs_source_remove_audio_capture_callback(cd->cur, clip_audio_cb, cd);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Playback                                                                  */
+
 /* Must be called with cd->mutex held, from the graphics thread. */
 static void show_clip(struct reelflow *cd, size_t index, int fade_ms)
 {
@@ -162,7 +297,13 @@ static void show_clip(struct reelflow *cd, size_t index, int fade_ms)
 	if (!next)
 		return;
 
-	if (fade_ms > 0 && cd->cur) {
+	bool fade = fade_ms > 0 && cd->cur;
+
+	/* A blend still running from before ends now. */
+	drop_outgoing_audio(cd);
+	obs_source_add_audio_capture_callback(next, clip_audio_cb, cd);
+
+	if (fade) {
 		os_atomic_set_bool(&cd->transitioning, true);
 		if (!obs_transition_start(cd->transition, OBS_TRANSITION_MODE_AUTO, (uint32_t)fade_ms, next)) {
 			os_atomic_set_bool(&cd->transitioning, false);
@@ -172,8 +313,24 @@ static void show_clip(struct reelflow *cd, size_t index, int fade_ms)
 		obs_transition_set(cd->transition, next);
 	}
 
+	/* Audio: the new clip leads; the old one fades out (or stops at once). */
+	obs_source_t *old = cd->cur;
+	pthread_mutex_lock(&cd->audio_mutex);
+	cd->a_lead = next;
+	if (fade) {
+		uint64_t now = os_gettime_ns();
+		cd->a_out = old; /* our reference moves to a_out */
+		cd->fade_start = now;
+		cd->fade_end = now + (uint64_t)fade_ms * 1000000ULL;
+		old = NULL;
+	}
+	pthread_mutex_unlock(&cd->audio_mutex);
+
 	/* The transition keeps its own references; drop ours to the old clip. */
-	obs_source_release(cd->cur);
+	if (old) {
+		obs_source_remove_audio_capture_callback(old, clip_audio_cb, cd);
+		obs_source_release(old);
+	}
 	cd->cur = next;
 	bfree(cd->cur_path);
 	cd->cur_path = bstrdup(path);
@@ -185,6 +342,8 @@ static void show_clip(struct reelflow *cd, size_t index, int fade_ms)
 
 static void stop_playback(struct reelflow *cd)
 {
+	drop_outgoing_audio(cd);
+	drop_lead_audio(cd);
 	obs_transition_set(cd->transition, NULL);
 	obs_source_release(cd->cur);
 	cd->cur = NULL;
@@ -319,12 +478,14 @@ static void *cd_create(obs_data_t *settings, obs_source_t *source)
 	cd->source = source;
 	cd->index = SIZE_MAX;
 	pthread_mutex_init(&cd->mutex, NULL);
+	pthread_mutex_init(&cd->audio_mutex, NULL);
 	da_init(cd->files);
 
 	cd->transition = obs_source_create_private("fade_transition", "reelflow-fade", NULL);
 	if (!cd->transition) {
 		obs_log(LOG_ERROR, "[ReelFlow] could not create fade transition");
 		pthread_mutex_destroy(&cd->mutex);
+		pthread_mutex_destroy(&cd->audio_mutex);
 		bfree(cd);
 		return NULL;
 	}
@@ -353,11 +514,18 @@ static void cd_destroy(void *data)
 	obs_source_remove_active_child(cd->source, cd->transition);
 	obs_transition_clear(cd->transition);
 	obs_source_release(cd->transition);
+	drop_outgoing_audio(cd);
+	drop_lead_audio(cd);
 	obs_source_release(cd->cur);
 
 	free_files(cd);
 	bfree(cd->cur_path);
+	clear_fifo(cd);
+	for (size_t ch = 0; ch < MAX_AUDIO_CHANNELS; ch++)
+		da_free(cd->mixbuf[ch]);
+	da_free(cd->tmpbuf);
 	pthread_mutex_destroy(&cd->mutex);
+	pthread_mutex_destroy(&cd->audio_mutex);
 	bfree(cd);
 }
 
@@ -403,6 +571,13 @@ static void cd_video_tick(void *data, float seconds)
 	update_size(cd);
 
 	pthread_mutex_lock(&cd->mutex);
+
+	/* Audio fade-out finished? (small margin for buffered audio) */
+	pthread_mutex_lock(&cd->audio_mutex);
+	bool fade_done = cd->a_out && os_gettime_ns() > cd->fade_end + 250000000ULL;
+	pthread_mutex_unlock(&cd->audio_mutex);
+	if (fade_done)
+		drop_outgoing_audio(cd);
 
 	enum cd_request req = cd->request;
 	cd->request = REQ_NONE;
@@ -510,38 +685,6 @@ static uint32_t cd_get_height(void *data)
 	return cd->height;
 }
 
-/*
- * Audio: OBS doesn't allow a composite source to also be an audio source,
- * and only audio sources get an Audio Mixer entry (volume, monitoring,
- * filters). So ReelFlow is a plain audio source that supplies its own mix:
- * each audio tick, OBS renders the private Fade transition first (it is
- * our child in enum_active_sources), then calls this to take the result
- * (track 1, already crossfaded) and feed it in as this source's audio.
- */
-static bool cd_audio_mix(void *data, uint64_t *ts_out, struct audio_output_data *audio_output, size_t channels,
-			 size_t sample_rate)
-{
-	UNUSED_PARAMETER(sample_rate);
-	struct reelflow *cd = data;
-	obs_source_t *tr = cd->transition;
-
-	if (obs_source_audio_pending(tr))
-		return false;
-
-	uint64_t ts = obs_source_get_audio_timestamp(tr);
-	if (!ts)
-		return false;
-
-	struct obs_source_audio_mix child;
-	obs_source_get_audio_mix(tr, &child);
-
-	for (size_t ch = 0; ch < channels; ch++)
-		memcpy(audio_output->data[ch], child.output[0].data[ch], AUDIO_OUTPUT_FRAMES * sizeof(float));
-
-	*ts_out = ts;
-	return true;
-}
-
 static void cd_enum_sources(void *data, obs_source_enum_proc_t cb, void *param)
 {
 	struct reelflow *cd = data;
@@ -637,7 +780,7 @@ static enum obs_media_state cd_get_state(void *data)
 struct obs_source_info reelflow_source_info = {
 	.id = "reelflow_source",
 	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CONTROLLABLE_MEDIA |
+	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_AUDIO | OBS_SOURCE_CONTROLLABLE_MEDIA |
 			OBS_SOURCE_DO_NOT_DUPLICATE,
 	.icon_type = OBS_ICON_TYPE_MEDIA,
 	.get_name = cd_get_name,
@@ -650,7 +793,6 @@ struct obs_source_info reelflow_source_info = {
 	.video_render = cd_video_render,
 	.get_width = cd_get_width,
 	.get_height = cd_get_height,
-	.audio_mix = cd_audio_mix,
 	.enum_active_sources = cd_enum_sources,
 	.enum_all_sources = cd_enum_sources,
 	.media_play_pause = cd_play_pause,
