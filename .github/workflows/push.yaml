@@ -100,6 +100,26 @@ jobs:
             echo "    ${file##*/}: $(sha256sum "${file}" | cut -d " " -f 1)" >> ${{ github.workspace }}/CHECKSUMS.txt
           done
 
+      - name: Release Notes 📝
+        if: fromJSON(steps.check.outputs.validTag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          : Release Notes 📝
+          if [[ "${RUNNER_DEBUG}" ]]; then set -x; fi
+
+          # An annotated tag's message becomes the release notes;
+          # a lightweight tag gets the checksums only.
+          notes="${{ github.workspace }}/RELEASE_NOTES.txt"
+          : > "${notes}"
+          ref_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq .object.type || true)"
+          if [[ "${ref_type}" == 'tag' ]]; then
+            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq .object.sha)"
+            gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}" --jq .message > "${notes}" || : > "${notes}"
+            echo >> "${notes}"
+          fi
+          cat ${{ github.workspace }}/CHECKSUMS.txt >> "${notes}"
+
       - name: Create Release 🛫
         if: fromJSON(steps.check.outputs.validTag)
         id: create_release
@@ -109,7 +129,7 @@ jobs:
           prerelease: ${{ fromJSON(steps.check.outputs.prerelease) }}
           tag_name: ${{ steps.check.outputs.version }}
           name: ${{ needs.build-project.outputs.pluginName }} ${{ steps.check.outputs.version }}
-          body_path: ${{ github.workspace }}/CHECKSUMS.txt
+          body_path: ${{ github.workspace }}/RELEASE_NOTES.txt
           files: |
             ${{ github.workspace }}/*.exe
             ${{ github.workspace }}/*.zip

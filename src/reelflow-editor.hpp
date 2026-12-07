@@ -37,6 +37,9 @@ public:
 	/* Stop timers before OBS shuts down. */
 	void shutdown();
 
+protected:
+	void changeEvent(QEvent *e) override;
+
 private:
 	ReelFlowEditorPrivate *d;
 };

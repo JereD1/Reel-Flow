@@ -81,7 +81,13 @@ endif()
 
 target_sources(
   ${CMAKE_PROJECT_NAME}
-  PRIVATE src/plugin-main.c src/reelflow-source.c src/reelflow-clip.c src/reelflow-dock.cpp src/reelflow-editor.cpp
+  PRIVATE
+    src/plugin-main.c
+    src/reelflow-source.c
+    src/reelflow-clip.c
+    src/reelflow-dock.cpp
+    src/reelflow-editor.cpp
+    src/reelflow-media.cpp
 )
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
