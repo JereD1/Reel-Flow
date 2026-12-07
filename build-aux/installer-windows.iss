@@ -77,9 +77,11 @@ begin
   Result := True;
   while IsOBSRunning do
   begin
-    if MsgBox('OBS Studio is running.' + #13#10#13#10 +
+    { In silent installs the box is answered with Cancel, so setup stops
+      instead of waiting forever. }
+    if SuppressibleMsgBox('OBS Studio is running.' + #13#10#13#10 +
               'Please close OBS (if it sits in the system tray, right-click its icon and choose Exit), then click OK.',
-              mbInformation, MB_OKCANCEL) = IDCANCEL then
+              mbInformation, MB_OKCANCEL, IDCANCEL) = IDCANCEL then
     begin
       Result := False;
       Exit;
