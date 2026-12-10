@@ -27,7 +27,10 @@ jobs:
 
   create-release:
     name: Create Release 🛫
-    if: github.ref_type == 'tag'
+    # Runs even if a build failed: the release only ships the Windows files,
+    # so a macOS build that never gets a runner must not hold it back. The
+    # Windows files are checked below instead.
+    if: github.ref_type == 'tag' && !cancelled()
     runs-on: ubuntu-24.04
     needs: build-project
     defaults:
@@ -88,6 +91,18 @@ jobs:
             done
           done
 
+      - name: Check Windows Files ☑️
+        if: fromJSON(steps.check.outputs.validTag)
+        run: |
+          : Check Windows Files ☑️
+          shopt -s nullglob
+          exe=(*.exe)
+          zip=(*.zip)
+          if (( ${#exe[@]} == 0 || ${#zip[@]} == 0 )); then
+            echo "::error::The Windows build produced no installer or zip: not releasing."
+            exit 1
+          fi
+
       - name: Generate Checksums 🪪
         if: fromJSON(steps.check.outputs.validTag)
         run: |
@@ -128,7 +143,7 @@ jobs:
           draft: false
           prerelease: ${{ fromJSON(steps.check.outputs.prerelease) }}
           tag_name: ${{ steps.check.outputs.version }}
-          name: ${{ needs.build-project.outputs.pluginName }} ${{ steps.check.outputs.version }}
+          name: ${{ needs.build-project.outputs.pluginName || 'obs-reelflow' }} ${{ steps.check.outputs.version }}
           body_path: ${{ github.workspace }}/RELEASE_NOTES.txt
           files: |
             ${{ github.workspace }}/*.exe
