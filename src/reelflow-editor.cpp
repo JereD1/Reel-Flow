@@ -25,8 +25,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  *       "in": ms, "out": ms (0 = end of file), "fade": ms (absent = playlist default),
  *       "markers": [
  *         {"type": "zoom", "start": ms, "end": ms, "zoom": 1.5, "x": 0.5, "y": 0.5},
- *         {"type": "slow", "start": ms, "end": ms, "speed": 0.5, "mute": false}
+ *         {"type": "slow", "start": ms, "end": ms, "speed": 0.5, "mute": false},
+ *         {"type": "cut", "start": ms, "end": ms}   (removed piece: skipped)
  *       ],
+ *       "splits": [{"at": ms}, ...]  (cut points made with Split; editor only)
  *       "enabled": bool (set by the dock's tick boxes; kept as is here)
  *     }
  *   }
@@ -47,11 +49,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-nix-platform.h> /* obs_get_nix_platform() for the preview */
 #endif
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -60,7 +64,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -103,6 +110,15 @@ struct Marker {
 	double speed = 0.5; /* 0.1 .. 1.0 of normal speed */
 	bool mute = false;  /* slow-mo: silence instead of low-pitched sound */
 };
+
+/* A piece of the clip removed with Delete: playback jumps over it. */
+struct Cut {
+	int64_t start = 0;
+	int64_t end = 0;
+};
+
+const int64_t MIN_PIECE_MS = 100;
+const int64_t FRAME_MS = 33; /* arrow-key step */
 
 /* ------------------------------------------------------------------------- */
 /* Preview                                                                   */
@@ -274,12 +290,181 @@ public:
 	int64_t outMs = 0;  /* 0 = end of file */
 	int64_t cursor = 0; /* preview position */
 	std::vector<Marker> markers;
-	int selected = -1;
+	int selected = -1;           /* selected marker */
+	std::vector<int64_t> splits; /* cut points made with Split */
+	std::vector<Cut> cuts;       /* pieces removed from playback */
+	int selectedPiece = -1;      /* selected piece of the clip bar */
+
+	/* A piece of the clip between IN, cut points and OUT. */
+	struct Piece {
+		int64_t start;
+		int64_t end;
+		bool cut;
+	};
+
+	bool isCut(int64_t t) const
+	{
+		for (const Cut &c : cuts)
+			if (t >= c.start && t < c.end)
+				return true;
+		return false;
+	}
+
+	std::vector<Piece> pieces() const
+	{
+		std::vector<Piece> out;
+		int64_t a = inMs, last = effectiveOut();
+		if (duration <= 0 || last <= a)
+			return out;
+		std::vector<int64_t> b{a};
+		for (int64_t t : splits)
+			if (t > a && t < last)
+				b.push_back(t);
+		std::sort(b.begin(), b.end());
+		b.erase(std::unique(b.begin(), b.end()), b.end());
+		b.push_back(last);
+		for (size_t i = 0; i + 1 < b.size(); i++)
+			out.push_back({b[i], b[i + 1], isCut((b[i] + b[i + 1]) / 2)});
+		return out;
+	}
+
+	int pieceAt(int64_t t) const
+	{
+		std::vector<Piece> ps = pieces();
+		for (int i = 0; i < (int)ps.size(); i++)
+			if (t >= ps[i].start && t < ps[i].end)
+				return i;
+		return -1;
+	}
+
+	/* ---- undo ---- */
+
+	struct Snap {
+		int64_t in, out;
+		std::vector<Marker> markers;
+		std::vector<int64_t> splits;
+		std::vector<Cut> cuts;
+	};
+
+	Snap snap() const { return {inMs, outMs, markers, splits, cuts}; }
+
+	/* Call before changing the edit, so Undo can bring it back. */
+	void remember()
+	{
+		undoStack.push_back(snap());
+		if (undoStack.size() > 200)
+			undoStack.erase(undoStack.begin());
+		redoStack.clear();
+	}
+
+	void clearHistory()
+	{
+		undoStack.clear();
+		redoStack.clear();
+	}
+
+	void undo() { stepHistory(undoStack, redoStack); }
+	void redo() { stepHistory(redoStack, undoStack); }
+
+	/* ---- editing ---- */
+
+	/* Make a cut point at the playhead (Shotcut/OpenCut: "split"). */
+	void splitAtCursor()
+	{
+		int64_t t = cursor;
+		if (duration <= 0 || t <= inMs + MIN_PIECE_MS || t >= effectiveOut() - MIN_PIECE_MS) {
+			QApplication::beep();
+			return;
+		}
+		for (int64_t sp : splits)
+			if (std::abs(sp - t) < MIN_PIECE_MS)
+				return;
+		remember();
+		splits.push_back(t);
+		std::sort(splits.begin(), splits.end());
+		selectPiece(pieceAt(t));
+		changedNow();
+	}
+
+	/* Delete: the selected marker, or cut out (or bring back) the selected piece. */
+	void deleteSelection()
+	{
+		if (selected >= 0) {
+			removeSelected();
+			return;
+		}
+		std::vector<Piece> ps = pieces();
+		if (selectedPiece < 0 || selectedPiece >= (int)ps.size())
+			return;
+		const Piece &pc = ps[selectedPiece];
+		if (pc.cut) {
+			remember();
+			uncut(pc.start, pc.end);
+		} else {
+			int kept = 0;
+			for (const Piece &x : ps)
+				kept += x.cut ? 0 : 1;
+			if (kept <= 1) {
+				QApplication::beep(); /* something has to play */
+				return;
+			}
+			remember();
+			cuts.push_back({pc.start, pc.end});
+			normalizeCuts();
+		}
+		changedNow();
+	}
+
+	/* Remove the cut point nearest t (joins two pieces). */
+	void joinAt(int64_t t)
+	{
+		int best = -1;
+		for (int i = 0; i < (int)splits.size(); i++)
+			if (std::abs(msToX(splits[i]) - msToX(t)) <= 5)
+				best = i;
+		if (best < 0)
+			return;
+		remember();
+		int64_t at = splits[best];
+		splits.erase(splits.begin() + best);
+		/* if only one side was cut out, the joined piece plays */
+		int i = pieceAt(at);
+		std::vector<Piece> ps = pieces();
+		if (i >= 0 && isCut(at - 1) != isCut(at))
+			uncut(ps[i].start, ps[i].end);
+		selectPiece(i);
+		changedNow();
+	}
+
+	void seekTo(int64_t t)
+	{
+		if (duration <= 0)
+			return;
+		cursor = std::clamp<int64_t>(t, 0, duration);
+		if (onSeek)
+			onSeek(cursor);
+		update();
+	}
+
+	/* IN, OUT, cut points and cut edges: where Up/Down jump. */
+	std::vector<int64_t> boundaries() const
+	{
+		std::vector<int64_t> b{inMs, effectiveOut()};
+		for (int64_t t : splits)
+			b.push_back(t);
+		for (const Cut &c : cuts) {
+			b.push_back(c.start);
+			b.push_back(c.end);
+		}
+		std::sort(b.begin(), b.end());
+		b.erase(std::unique(b.begin(), b.end()), b.end());
+		return b;
+	}
 
 	explicit TimelineWidget(QWidget *parent) : QWidget(parent)
 	{
 		setMinimumHeight(totalHeight());
-		setMinimumWidth(420);
+		setMinimumWidth(300);
 		setMouseTracking(true);
 		setFocusPolicy(Qt::StrongFocus);
 		setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -291,6 +476,7 @@ public:
 	{
 		if (duration < MIN_MARKER_MS)
 			return;
+		remember();
 		Marker m;
 		m.type = type;
 		m.start = std::clamp<int64_t>(at, 0, duration - MIN_MARKER_MS);
@@ -308,6 +494,7 @@ public:
 	{
 		if (selected < 0 || selected >= (int)markers.size())
 			return;
+		remember();
 		markers.erase(markers.begin() + selected);
 		selected = -1;
 		update();
@@ -459,6 +646,50 @@ protected:
 		p.setBrush(Qt::NoBrush);
 		p.drawRect(QRectF(inX, TRACK_Y + 0.5, outX - inX, TRACK_H - 1));
 
+		/* Cut-out pieces: dark and hatched; playback jumps over them */
+		for (const Piece &pc : pieces()) {
+			if (!pc.cut)
+				continue;
+			QRectF r(msToX(pc.start), TRACK_Y, msToX(pc.end) - msToX(pc.start), TRACK_H);
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(0, 0, 0, 185));
+			p.drawRect(r);
+			p.setBrush(QBrush(QColor(255, 90, 90, 140), Qt::BDiagPattern));
+			p.drawRect(r);
+			if (r.width() > 26) {
+				p.setPen(QColor(255, 150, 150));
+				p.drawText(r, Qt::AlignCenter, "cut");
+			}
+		}
+
+		/* Cut points */
+		for (int64_t t : splits) {
+			if (t <= inMs || t >= effectiveOut())
+				continue;
+			double x = msToX(t);
+			p.setPen(QPen(Qt::white, 2));
+			p.drawLine(QPointF(x, TRACK_Y), QPointF(x, TRACK_Y + TRACK_H));
+			QPainterPath dia;
+			dia.moveTo(x, TRACK_Y - 5);
+			dia.lineTo(x + 4, TRACK_Y);
+			dia.lineTo(x, TRACK_Y + 5);
+			dia.lineTo(x - 4, TRACK_Y);
+			dia.closeSubpath();
+			p.fillPath(dia, Qt::white);
+		}
+
+		/* Selected piece */
+		{
+			std::vector<Piece> ps = pieces();
+			if (selectedPiece >= 0 && selectedPiece < (int)ps.size()) {
+				const Piece &pc = ps[selectedPiece];
+				QRectF r(msToX(pc.start), TRACK_Y, msToX(pc.end) - msToX(pc.start), TRACK_H);
+				p.setPen(QPen(QColor(255, 214, 10), 2));
+				p.setBrush(Qt::NoBrush);
+				p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 3, 3);
+			}
+		}
+
 		/* In/Out handles */
 		auto handle = [&](double x, QColor c, const char *label, bool left) {
 			p.setPen(Qt::NoPen);
@@ -518,6 +749,8 @@ protected:
 		double x = e->position().x();
 		int y = (int)e->position().y();
 		changed = false;
+		pressSnap = snap();
+		setFocus();
 
 		if (y < TRACK_Y + TRACK_H + 4) {
 			if (std::abs(x - msToX(inMs)) <= 6) {
@@ -526,6 +759,12 @@ protected:
 				drag = Drag::Out;
 			} else {
 				drag = Drag::Scrub;
+				if (selected >= 0) {
+					selected = -1;
+					if (onSelect)
+						onSelect();
+				}
+				selectPiece(pieceAt(xToMs(x)));
 				scrubTo(x);
 			}
 			return;
@@ -534,6 +773,7 @@ protected:
 		int lane = laneAt(y);
 		if (lane < 0)
 			return;
+		selectPiece(-1);
 		Drag edge = Drag::None;
 		int hit = markerAt(lane, x, edge);
 		if (hit != selected) {
@@ -610,8 +850,12 @@ protected:
 	void mouseReleaseEvent(QMouseEvent *) override
 	{
 		drag = Drag::None;
-		if (changed && onChanged)
-			onChanged();
+		if (changed) {
+			undoStack.push_back(pressSnap);
+			redoStack.clear();
+			if (onChanged)
+				onChanged();
+		}
 		changed = false;
 	}
 
@@ -619,6 +863,11 @@ protected:
 	{
 		if (duration <= 0)
 			return;
+		/* double-click a cut point on the clip bar: join the pieces */
+		if (e->position().y() < TRACK_Y + TRACK_H + 4) {
+			joinAt(xToMs(e->position().x()));
+			return;
+		}
 		int lane = laneAt((int)e->position().y());
 		Drag d = Drag::None;
 		if (lane >= 0 && markerAt(lane, e->position().x(), d) < 0)
@@ -627,16 +876,150 @@ protected:
 
 	void keyPressEvent(QKeyEvent *e) override
 	{
-		if (e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace)
-			removeSelected();
-		else
+		bool ctrl = e->modifiers() & Qt::ControlModifier;
+		bool shift = e->modifiers() & Qt::ShiftModifier;
+		switch (e->key()) {
+		case Qt::Key_Delete:
+		case Qt::Key_Backspace:
+			deleteSelection();
+			break;
+		case Qt::Key_S:
+			splitAtCursor();
+			break;
+		case Qt::Key_Z:
+			if (!ctrl)
+				return QWidget::keyPressEvent(e);
+			shift ? redo() : undo();
+			break;
+		case Qt::Key_Y:
+			if (!ctrl)
+				return QWidget::keyPressEvent(e);
+			redo();
+			break;
+		case Qt::Key_Left:
+			seekTo(cursor - (shift ? 1000 : FRAME_MS));
+			break;
+		case Qt::Key_Right:
+			seekTo(cursor + (shift ? 1000 : FRAME_MS));
+			break;
+		case Qt::Key_Home:
+			seekTo(inMs);
+			break;
+		case Qt::Key_End:
+			seekTo(effectiveOut());
+			break;
+		case Qt::Key_Up:
+		case Qt::Key_Down: {
+			std::vector<int64_t> b = boundaries();
+			int64_t t = cursor;
+			if (e->key() == Qt::Key_Up) {
+				for (auto it = b.rbegin(); it != b.rend(); ++it)
+					if (*it < t - 5) {
+						seekTo(*it);
+						break;
+					}
+			} else {
+				for (int64_t x : b)
+					if (x > t + 5) {
+						seekTo(x);
+						break;
+					}
+			}
+			break;
+		}
+		case Qt::Key_I:
+			if (cursor < effectiveOut() - MIN_CLIP_MS) {
+				remember();
+				inMs = std::max<int64_t>(cursor, 0);
+				changedNow();
+			}
+			break;
+		case Qt::Key_O:
+			if (cursor > inMs + MIN_CLIP_MS) {
+				remember();
+				outMs = cursor >= duration - 50 ? 0 : cursor;
+				changedNow();
+			}
+			break;
+		default:
 			QWidget::keyPressEvent(e);
+		}
 	}
 
 private:
 	Drag drag = Drag::None;
 	int64_t grabOffset = 0;
 	bool changed = false;
+	Snap pressSnap;
+	std::vector<Snap> undoStack, redoStack;
+
+	void changedNow()
+	{
+		update();
+		if (onChanged)
+			onChanged();
+	}
+
+	void selectPiece(int i)
+	{
+		if (i == selectedPiece)
+			return;
+		selectedPiece = i;
+		update();
+	}
+
+	void normalizeCuts()
+	{
+		std::sort(cuts.begin(), cuts.end(), [](const Cut &a, const Cut &b) { return a.start < b.start; });
+		std::vector<Cut> merged;
+		for (const Cut &c : cuts) {
+			if (c.end <= c.start)
+				continue;
+			if (!merged.empty() && c.start <= merged.back().end)
+				merged.back().end = std::max(merged.back().end, c.end);
+			else
+				merged.push_back(c);
+		}
+		cuts = merged;
+	}
+
+	/* Bring back [a, b): take it out of every cut. */
+	void uncut(int64_t a, int64_t b)
+	{
+		std::vector<Cut> out;
+		for (const Cut &c : cuts) {
+			if (c.end <= a || c.start >= b) {
+				out.push_back(c);
+				continue;
+			}
+			if (c.start < a)
+				out.push_back({c.start, a});
+			if (c.end > b)
+				out.push_back({b, c.end});
+		}
+		cuts = out;
+	}
+
+	void stepHistory(std::vector<Snap> &from, std::vector<Snap> &to)
+	{
+		if (from.empty()) {
+			QApplication::beep();
+			return;
+		}
+		to.push_back(snap());
+		Snap s = from.back();
+		from.pop_back();
+		inMs = s.in;
+		outMs = s.out;
+		markers = s.markers;
+		splits = s.splits;
+		cuts = s.cuts;
+		selected = -1;
+		selectedPiece = -1;
+		if (onSelect)
+			onSelect();
+		changedNow();
+	}
 
 	void scrubTo(double x)
 	{
@@ -661,6 +1044,8 @@ struct SeqClip {
 class SequenceWidget : public QWidget {
 public:
 	std::function<void(int, int64_t)> onPick; /* clip index, file time */
+	std::function<void(int)> onDelete;        /* Delete pressed: remove this clip */
+	QWidget *forwardKeys = nullptr;           /* other keys (S, arrows...) go here */
 
 	std::vector<SeqClip> clips;
 	int current = -1;   /* the clip loaded in the editor */
@@ -669,10 +1054,21 @@ public:
 	explicit SequenceWidget(QWidget *parent) : QWidget(parent)
 	{
 		setFixedHeight(TOTAL_H);
-		setMinimumWidth(420);
+		setMinimumWidth(300);
 		setMouseTracking(true);
+		setFocusPolicy(Qt::ClickFocus); /* click it, then Delete removes the open clip */
 		setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 		setToolTip(QString());
+
+		/* While dragging, wait for the mouse to settle on another clip
+		 * before opening it, so sweeping past clips stays smooth. */
+		switchTimer.setSingleShot(true);
+		switchTimer.setInterval(120);
+		QObject::connect(&switchTimer, &QTimer::timeout, this, [this]() {
+			if (switchClip >= 0 && onPick)
+				onPick(switchClip, switchTime);
+			switchClip = -1;
+		});
 	}
 
 	void setClips(std::vector<SeqClip> c, int cur)
@@ -683,9 +1079,13 @@ public:
 		update();
 	}
 
+	bool playsClip(int i) const { return i >= 0 && i < (int)clips.size() && plays(i); }
+
 	/* Keep the playhead on screen while the preview plays. */
 	void follow()
 	{
+		if (dragging)
+			return; /* the mouse is in charge */
 		double x = playheadX();
 		if (x < 0)
 			return;
@@ -710,7 +1110,11 @@ protected:
 	double zoom = 1.0;
 	double scrollX = 0;
 	int hover = -1;
-	int pressed = -1;
+	bool dragging = false; /* the playhead is being dragged */
+	double dragX = 0;      /* where (view x) while dragging */
+	QTimer switchTimer;
+	int switchClip = -1; /* clip to open when the mouse settles */
+	int64_t switchTime = 0;
 	std::vector<QRectF> blocks;   /* content coordinates (before scrolling) */
 	std::vector<int64_t> seqTime; /* play time where each clip starts */
 	int64_t totalMs = 0;
@@ -785,6 +1189,49 @@ protected:
 			if (x >= blocks[i].left() && x <= blocks[i].right() && pos.y() >= RULER_H)
 				return i;
 		return -1;
+	}
+
+	/* The clip under view x, ignoring height: in a gap, the nearer one. */
+	int clipAtX(double viewX) const
+	{
+		if (blocks.empty())
+			return -1;
+		double x = viewX + scrollX;
+		for (int i = 0; i < (int)blocks.size(); i++) {
+			if (x <= blocks[i].right() + GAP / 2.0)
+				return i;
+		}
+		return (int)blocks.size() - 1;
+	}
+
+	/* Move the playhead to view x: scrub the open clip, or line up the clip
+	 * under the mouse to open once it settles there. */
+	void scrubTo(double viewX)
+	{
+		/* drag past either edge to scroll along */
+		if (viewX < 0 || viewX > width()) {
+			scrollX += viewX < 0 ? viewX : viewX - width();
+			clampScroll();
+		}
+		double minX = blocks.empty() ? 0 : blocks.front().left() - scrollX;
+		double maxX = blocks.empty() ? width() : blocks.back().right() - scrollX;
+		dragX = std::clamp(viewX, std::max(0.0, minX), std::min((double)width(), maxX));
+
+		int i = clipAtX(dragX);
+		if (i < 0)
+			return;
+		int64_t t = fileTimeAt(i, dragX);
+		if (i == current) {
+			switchTimer.stop();
+			switchClip = -1;
+			if (onPick)
+				onPick(i, t);
+		} else {
+			switchClip = i;
+			switchTime = t;
+			switchTimer.start();
+		}
+		update();
 	}
 
 	int64_t fileTimeAt(int i, double viewX) const
@@ -896,7 +1343,9 @@ protected:
 			p.restore();
 
 			if (i == current) {
-				p.setPen(QPen(Qt::white, 2));
+				/* yellow while the playlist timeline has the keyboard:
+				 * Delete removes this clip */
+				p.setPen(QPen(hasFocus() ? QColor(255, 214, 10) : QColor(Qt::white), 2));
 				p.setBrush(Qt::NoBrush);
 				p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 5, 5);
 			} else if (i == hover) {
@@ -907,7 +1356,7 @@ protected:
 		}
 
 		/* Playhead */
-		double px = playheadX();
+		double px = dragging ? dragX + scrollX : playheadX();
 		if (px >= 0) {
 			double x = px - scrollX;
 			p.setPen(QPen(Qt::white, 2));
@@ -925,11 +1374,11 @@ protected:
 
 	void mousePressEvent(QMouseEvent *e) override
 	{
-		if (e->button() != Qt::LeftButton)
+		if (e->button() != Qt::LeftButton || clips.empty())
 			return;
-		pressed = blockAt(e->position());
-		if (pressed >= 0 && onPick)
-			onPick(pressed, fileTimeAt(pressed, e->position().x()));
+		dragging = true;
+		setCursor(Qt::SizeHorCursor);
+		scrubTo(e->position().x());
 	}
 
 	void mouseMoveEvent(QMouseEvent *e) override
@@ -950,18 +1399,45 @@ protected:
 			}
 			update();
 		}
-		/* drag to scrub inside the clip you pressed */
-		if ((e->buttons() & Qt::LeftButton) && pressed >= 0 && pressed == current && onPick)
-			onPick(pressed, fileTimeAt(pressed, e->position().x()));
+		/* drag the playhead anywhere along the playlist */
+		if (dragging && (e->buttons() & Qt::LeftButton))
+			scrubTo(e->position().x());
 	}
 
-	void mouseReleaseEvent(QMouseEvent *) override { pressed = -1; }
+	void mouseReleaseEvent(QMouseEvent *e) override
+	{
+		if (e->button() != Qt::LeftButton || !dragging)
+			return;
+		/* let go over another clip: open it there now */
+		if (switchTimer.isActive()) {
+			switchTimer.stop();
+			if (switchClip >= 0 && onPick)
+				onPick(switchClip, switchTime);
+			switchClip = -1;
+		}
+		dragging = false;
+		unsetCursor();
+		update();
+	}
 
 	void leaveEvent(QEvent *) override
 	{
 		hover = -1;
 		update();
 	}
+
+	void keyPressEvent(QKeyEvent *e) override
+	{
+		if ((e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace) && current >= 0 && onDelete)
+			onDelete(current);
+		else if (forwardKeys)
+			QApplication::sendEvent(forwardKeys, e);
+		else
+			QWidget::keyPressEvent(e);
+	}
+
+	void focusInEvent(QFocusEvent *) override { update(); }
+	void focusOutEvent(QFocusEvent *) override { update(); }
 
 	void wheelEvent(QWheelEvent *e) override
 	{
@@ -985,19 +1461,64 @@ protected:
 	}
 };
 
+/* Panels side by side when there is room for them, stacked when not. */
+class ReflowRow : public QWidget {
+public:
+	explicit ReflowRow(QWidget *parent) : QWidget(parent), box(new QBoxLayout(QBoxLayout::LeftToRight, this))
+	{
+		box->setContentsMargins(0, 0, 0, 0);
+	}
+
+	void addPanel(QWidget *w) { box->addWidget(w, 1, Qt::AlignTop); }
+
+protected:
+	void resizeEvent(QResizeEvent *e) override
+	{
+		QWidget::resizeEvent(e);
+		int need = 0;
+		for (int i = 0; i < box->count(); i++)
+			if (QWidget *w = box->itemAt(i)->widget())
+				need += w->sizeHint().width() + box->spacing();
+		auto dir = e->size().width() >= need ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom;
+		if (box->direction() != dir)
+			box->setDirection(dir);
+	}
+
+private:
+	QBoxLayout *box;
+};
+
+/* Space plays and pauses anywhere in the editor window, whatever has the
+ * keyboard (a spin box or the clip list would otherwise take it). */
+class SpaceKey : public QObject {
+public:
+	SpaceKey(QWidget *window, std::function<void()> fn) : QObject(window), win(window), fn(std::move(fn)) {}
+
+protected:
+	bool eventFilter(QObject *obj, QEvent *e) override
+	{
+		if (e->type() != QEvent::KeyPress)
+			return false;
+		auto *ke = static_cast<QKeyEvent *>(e);
+		if (ke->key() != Qt::Key_Space || ke->modifiers() != Qt::NoModifier)
+			return false;
+		auto *w = qobject_cast<QWidget *>(obj);
+		if (!w || w->window() != win || !win->isActiveWindow())
+			return false;
+		if (!ke->isAutoRepeat())
+			fn();
+		return true;
+	}
+
+private:
+	QWidget *win;
+	std::function<void()> fn;
+};
+
 /* How long a clip plays: its trimmed length, stretched by slow motion. */
 int64_t playLength(const struct rf_edit &e, int64_t in, int64_t out)
 {
-	double len = (double)(out - in);
-	for (size_t i = 0; i < e.num_markers; i++) {
-		const struct rf_marker &m = e.markers[i];
-		if (m.type != RF_MARKER_SLOW || m.speed <= 0.0)
-			continue;
-		int64_t a = std::max(m.start_ms, in), b = std::min(m.end_ms, out);
-		if (b > a)
-			len += (double)(b - a) * (1.0 / m.speed - 1.0);
-	}
-	return (int64_t)len;
+	return (int64_t)rf_edit_play_ms(&e, in, out);
 }
 
 } // namespace
@@ -1040,6 +1561,11 @@ public:
 	QTimer probeTimer;
 	obs_source_t *player = nullptr; /* the editor's own preview player */
 	int probeTries = 0;
+	bool playThrough = false; /* Play pressed: carry on into the next clips */
+	bool playOnLoad = false;  /* start playing once the clip being opened is ready */
+	QSplitter *split = nullptr;
+	QWidget *panel = nullptr;
+	bool sized = false;
 
 	explicit ReelFlowEditorPrivate(ReelFlowEditor *editor) : q(editor) {}
 
@@ -1119,12 +1645,75 @@ public:
 		sequence->setClips(std::move(out), files.indexOf(path));
 	}
 
+	/* Delete on the playlist timeline: take the clip out of the playlist. Its
+	 * edits stay saved, so adding it again brings them back. A clip that
+	 * comes from a folder can't be taken out on its own: it gets unticked. */
+	void removeClip(int index)
+	{
+		auto src = source();
+		if (!src || index < 0 || index >= files.size())
+			return;
+		const QString f = files[index];
+		flushSave();
+
+		OBSDataAutoRelease s = obs_source_get_settings(src);
+		OBSDataArrayAutoRelease arr = obs_data_get_array(s, "playlist");
+		OBSDataArrayAutoRelease kept = obs_data_array_create();
+		bool removed = false;
+		for (size_t i = 0; i < obs_data_array_count(arr); i++) {
+			OBSDataAutoRelease item = obs_data_array_item(arr, i);
+			if (!removed && QString::fromUtf8(obs_data_get_string(item, "value")) == f) {
+				removed = true;
+				continue;
+			}
+			obs_data_array_push_back(kept, item);
+		}
+		if (removed && files.size() <= 1) {
+			QApplication::beep(); /* keep at least one clip */
+			return;
+		}
+
+		OBSDataAutoRelease upd = obs_data_create();
+		if (removed) {
+			obs_data_set_array(upd, "playlist", kept);
+		} else {
+			QByteArray key = f.toUtf8();
+			OBSDataAutoRelease edits = obs_data_get_obj(s, "clip_edits");
+			OBSDataAutoRelease newEdits = obs_data_create();
+			if (edits)
+				obs_data_apply(newEdits, edits);
+			OBSDataAutoRelease entry = obs_data_get_obj(newEdits, key.constData());
+			OBSDataAutoRelease newEntry = obs_data_create();
+			if (entry)
+				obs_data_apply(newEntry, entry);
+			obs_data_set_bool(newEntry, "enabled", false);
+			obs_data_set_obj(newEdits, key.constData(), newEntry);
+			obs_data_set_obj(upd, "clip_edits", newEdits);
+		}
+
+		QString target = path;
+		if (removed && f == path)
+			target = files[index + 1 < files.size() ? index + 1 : index - 1];
+		obs_source_update(src, upd);
+
+		refreshClipList();
+		if (target != path)
+			loadClip(target);
+		if (!removed)
+			info->setText(QFileInfo(f).fileName() +
+				      " comes from a folder, so it was unticked (skipped) instead of removed.");
+	}
+
 	/* A click on the sequence: open that clip there, or seek in this one. */
 	void pick(int index, int64_t ms)
 	{
 		if (index < 0 || index >= files.size())
 			return;
 		if (files[index] == path) {
+			if (pendingSeek >= 0) {
+				pendingSeek = ms; /* still opening: go there once it's open */
+				return;
+			}
 			timeline->cursor = ms;
 			if (player)
 				rf_clip_seek(player, ms);
@@ -1146,6 +1735,7 @@ public:
 		loading = true;
 		path = newPath;
 		pendingSeek = -1;
+		playOnLoad = playThrough; /* playing: the next clip plays on */
 		q->setWindowTitle("ReelFlow Editor - " + QFileInfo(path).fileName());
 
 		timeline->path = path;
@@ -1155,6 +1745,10 @@ public:
 		timeline->cursor = 0;
 		timeline->markers.clear();
 		timeline->selected = -1;
+		timeline->splits.clear();
+		timeline->cuts.clear();
+		timeline->selectedPiece = -1;
+		timeline->clearHistory();
 		defaultFade->setChecked(true);
 
 		if (auto src = source()) {
@@ -1172,6 +1766,12 @@ public:
 				OBSDataArrayAutoRelease arr = obs_data_get_array(obj, "markers");
 				for (size_t i = 0; i < obs_data_array_count(arr); i++) {
 					OBSDataAutoRelease mo = obs_data_array_item(arr, i);
+					if (strcmp(obs_data_get_string(mo, "type"), "cut") == 0) {
+						Cut c{obs_data_get_int(mo, "start"), obs_data_get_int(mo, "end")};
+						if (c.end > c.start)
+							timeline->cuts.push_back(c);
+						continue;
+					}
 					Marker m;
 					m.type = strcmp(obs_data_get_string(mo, "type"), "slow") == 0 ? Marker::Slow
 												      : Marker::Zoom;
@@ -1189,11 +1789,19 @@ public:
 					if (m.end > m.start)
 						timeline->markers.push_back(m);
 				}
+				OBSDataArrayAutoRelease sp = obs_data_get_array(obj, "splits");
+				for (size_t i = 0; i < obs_data_array_count(sp); i++) {
+					OBSDataAutoRelease so = obs_data_array_item(sp, i);
+					timeline->splits.push_back(obs_data_get_int(so, "at"));
+				}
+				std::sort(timeline->splits.begin(), timeline->splits.end());
 			}
 		}
 		fadeSpin->setEnabled(!defaultFade->isChecked());
 
 		timeline->cursor = timeline->inMs;
+		if (!sequence->hasFocus())
+			timeline->setFocus(); /* keys (S, Delete, arrows, Ctrl+Z) go to the timeline */
 		refreshClipList();
 		startPlayer();
 		syncMarkerFields();
@@ -1245,7 +1853,22 @@ public:
 			}
 			obs_data_array_push_back(arr, mo);
 		}
+		for (const Cut &c : timeline->cuts) {
+			OBSDataAutoRelease mo = obs_data_create();
+			obs_data_set_string(mo, "type", "cut");
+			obs_data_set_int(mo, "start", c.start);
+			obs_data_set_int(mo, "end", c.end);
+			obs_data_array_push_back(arr, mo);
+		}
 		obs_data_set_array(obj, "markers", arr);
+
+		OBSDataArrayAutoRelease sp = obs_data_array_create();
+		for (int64_t t : timeline->splits) {
+			OBSDataAutoRelease so = obs_data_create();
+			obs_data_set_int(so, "at", t);
+			obs_data_array_push_back(sp, so);
+		}
+		obs_data_set_array(obj, "splits", sp);
 		return obj;
 	}
 
@@ -1318,18 +1941,43 @@ public:
 	{
 		if (!player)
 			return;
-		if (playing()) {
+		if (playing() || playOnLoad) {
+			playThrough = false;
+			playOnLoad = false;
 			rf_clip_play(player, false);
 			return;
 		}
-		/* Play the edited part: from the cursor, or from IN if the cursor
-		 * is outside the trim. */
-		int64_t t = timeline->cursor;
-		if (t < timeline->inMs || t >= timeline->effectiveOut() - 100) {
-			rf_clip_seek(player, timeline->inMs);
-			timeline->cursor = timeline->inMs;
+		playThrough = true;
+		if (timeline->duration <= 0) {
+			playOnLoad = true; /* still opening: play once it's ready */
+			return;
 		}
+		playFromCursor();
+	}
+
+	/* Play from the playhead (from IN if the playhead is outside the trim). */
+	void playFromCursor()
+	{
+		int64_t t = pendingSeek >= 0 ? pendingSeek : timeline->cursor;
+		pendingSeek = -1;
+		if (t < timeline->inMs || t >= timeline->effectiveOut() - 100)
+			t = timeline->inMs;
+		timeline->cursor = t;
+		rf_clip_seek(player, t);
 		rf_clip_play(player, true);
+	}
+
+	/* The open clip played to its OUT: open the next ticked clip and play on. */
+	void playNextClip()
+	{
+		int i = files.indexOf(path) + 1;
+		while (i < files.size() && !sequence->playsClip(i))
+			i++;
+		if (i >= files.size()) {
+			playThrough = false; /* end of the playlist */
+			return;
+		}
+		loadClip(files[i]); /* plays from its IN once open */
 	}
 
 	/* Wait for the player to open the file to learn the clip's length. */
@@ -1340,8 +1988,15 @@ public:
 			probeTimer.stop();
 			timeline->duration = dur;
 			clampToDuration();
-			if (pendingSeek >= 0) {
-				int64_t t = std::clamp<int64_t>(pendingSeek, 0, dur);
+			if (pendingSeek >= 0)
+				pendingSeek = std::clamp<int64_t>(pendingSeek, 0, dur);
+			if (playOnLoad) {
+				playOnLoad = false;
+				if (pendingSeek < 0)
+					timeline->cursor = timeline->inMs;
+				playFromCursor();
+			} else if (pendingSeek >= 0) {
+				int64_t t = pendingSeek;
 				pendingSeek = -1;
 				timeline->cursor = t;
 				rf_clip_seek(player, t);
@@ -1388,7 +2043,10 @@ public:
 		bool isPlaying = playing();
 		if (isPlaying)
 			timeline->cursor = obs_source_media_get_time(player);
-		playBtn->setText(isPlaying ? "Pause" : "Play");
+		else if (playThrough && !playOnLoad && player &&
+			 obs_source_media_get_state(player) == OBS_MEDIA_STATE_ENDED)
+			playNextClip();
+		playBtn->setText(isPlaying || playOnLoad ? "Pause" : "Play");
 		timeLabel->setText(formatMs(timeline->cursor, true) + " / " + formatMs(timeline->duration, true));
 		timeline->update();
 
@@ -1409,7 +2067,9 @@ public:
 			info->setText("Reading clip...");
 			return;
 		}
-		int64_t len = timeline->effectiveOut() - timeline->inMs;
+		struct rf_edit e;
+		currentEdit(&e);
+		int64_t len = playLength(e, timeline->inMs, timeline->effectiveOut());
 		info->setText(QString("Length %1   |   plays %2 to %3 (%4)")
 				      .arg(formatMs(timeline->duration, true))
 				      .arg(formatMs(timeline->inMs, true))
@@ -1453,6 +2113,7 @@ public:
 		int sel = timeline->selected;
 		if (sel < 0 || sel >= (int)timeline->markers.size())
 			return;
+		timeline->remember();
 		Marker &m = timeline->markers[sel];
 		int64_t d = timeline->duration;
 		int64_t start = (int64_t)(mStart->value() * 1000.0);
@@ -1477,7 +2138,9 @@ ReelFlowEditor::ReelFlowEditor(QWidget *parent) : QDialog(parent), d(new ReelFlo
 {
 	setWindowTitle("ReelFlow Editor");
 	setModal(false);
-	resize(1000, 940);
+	setMinimumSize(360, 360);
+	QRect avail = screen()->availableGeometry();
+	resize(std::min(1100, avail.width() * 9 / 10), std::min(980, avail.height() * 9 / 10));
 
 	auto *root = new QVBoxLayout(this);
 
@@ -1503,88 +2166,115 @@ ReelFlowEditor::ReelFlowEditor(QWidget *parent) : QDialog(parent), d(new ReelFlo
 	d->info = new QLabel(this);
 	root->addWidget(d->info);
 
-	/* Preview (the editor's own player; never the live source) */
-	d->preview = new PreviewWidget(this);
-	d->preview->setMinimumHeight(260);
-	root->addWidget(d->preview, 1);
+	/* Preview on top; everything else below, scrolling if the window is
+	 * short. Drag the bar between them to give either more room. */
+	d->split = new QSplitter(Qt::Vertical, this);
+	d->split->setChildrenCollapsible(false);
+	root->addWidget(d->split, 1);
+
+	auto *viewPane = new QWidget(d->split);
+	auto *viewL = new QVBoxLayout(viewPane);
+	viewL->setContentsMargins(0, 0, 0, 4);
+	d->preview = new PreviewWidget(viewPane);
+	d->preview->setMinimumHeight(120);
+	viewL->addWidget(d->preview, 1);
 
 	auto *playRow = new QHBoxLayout();
-	d->playBtn = new QPushButton("Play", this);
-	d->playBtn->setToolTip("Preview the edited clip here (Space). Nothing plays in OBS.");
-	d->playBtn->setShortcut(QKeySequence(Qt::Key_Space));
-	d->timeLabel = new QLabel("0:00.0 / 0:00.0", this);
+	d->playBtn = new QPushButton("Play", viewPane);
+	d->playBtn->setToolTip("Play from the playhead and on through the playlist (Space). Nothing plays in OBS.");
+	d->timeLabel = new QLabel("0:00.0 / 0:00.0", viewPane);
+	auto *undoBtn = new QPushButton("Undo", viewPane);
+	auto *redoBtn = new QPushButton("Redo", viewPane);
+	undoBtn->setToolTip("Undo the last change to this clip (Ctrl+Z)");
+	redoBtn->setToolTip("Redo (Ctrl+Y)");
 	playRow->addWidget(d->playBtn);
 	playRow->addWidget(d->timeLabel);
 	playRow->addStretch(1);
-	root->addLayout(playRow);
+	playRow->addWidget(undoBtn);
+	playRow->addWidget(redoBtn);
+	viewL->addLayout(playRow);
+	d->split->addWidget(viewPane);
 
-	/* Sequence: the whole playlist */
+	auto *scroll = new QScrollArea(d->split);
+	scroll->setWidgetResizable(true);
+	scroll->setFrameShape(QFrame::NoFrame);
+	scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	d->panel = new QWidget(scroll);
+	auto *pl = new QVBoxLayout(d->panel);
+	pl->setContentsMargins(0, 0, 4, 0);
+	scroll->setWidget(d->panel);
+	d->split->addWidget(scroll);
+	d->split->setStretchFactor(0, 1);
+	d->split->setStretchFactor(1, 0);
+
 	auto sectionLabel = [this](const QString &text) {
 		auto *l = new QLabel(text, this);
+		l->setWordWrap(true);
 		l->setStyleSheet("color: #8b919a; font-weight: 600; padding-top: 4px;");
 		return l;
 	};
-	root->addWidget(sectionLabel("PLAYLIST TIMELINE   ·   click a clip to jump there, "
-				     "scroll to move, Ctrl + scroll to zoom"));
-	d->sequence = new SequenceWidget(this);
-	root->addWidget(d->sequence);
+
+	/* Sequence: the whole playlist */
+	pl->addWidget(sectionLabel("PLAYLIST TIMELINE   ·   click or drag to move between clips, Delete removes the "
+				   "open clip from the playlist, scroll to move, Ctrl + scroll to zoom"));
+	d->sequence = new SequenceWidget(d->panel);
+	pl->addWidget(d->sequence);
 
 	/* Timeline of the open clip */
-	root->addWidget(sectionLabel("THIS CLIP"));
-	d->timeline = new TimelineWidget(this);
-	root->addWidget(d->timeline);
+	pl->addWidget(sectionLabel("THIS CLIP"));
+	d->timeline = new TimelineWidget(d->panel);
+	pl->addWidget(d->timeline);
 
-	auto *hint = new QLabel(
-		"Drag the green IN and red OUT handles to trim. Click or drag on the clip bar to "
-		"scrub the preview. Double-click the Zoom or Slow-mo row to add a marker; drag it to move, drag "
-		"its edges to resize, press Delete to remove it.",
-		this);
+	auto *hint =
+		new QLabel("S splits at the playhead  ·  click a piece, Delete cuts it out (Delete again brings it "
+			   "back, double-click a cut point to join)  ·  I / O set IN / OUT  ·  arrows step, Shift 1 s  "
+			   "·  Up / Down jump between cuts  ·  Space plays  ·  double-click the Zoom or Slow-mo row "
+			   "to add a marker",
+			   this);
 	hint->setWordWrap(true);
 	hint->setStyleSheet("color: gray;");
-	root->addWidget(hint);
+	pl->addWidget(hint);
 
-	/* Trim */
-	auto *trimRow = new QHBoxLayout();
-	auto *setIn = new QPushButton("Set IN here", this);
-	auto *setOut = new QPushButton("Set OUT here", this);
-	auto *resetTrim = new QPushButton("Reset trim", this);
+	/* Controls: two panels side by side when there's room, stacked when not */
+	auto *controls = new ReflowRow(d->panel);
+
+	auto *editBox = new QGroupBox("Trim and blend", controls);
+	auto *eg = new QGridLayout(editBox);
+	auto *setIn = new QPushButton("Set IN (I)", editBox);
+	auto *setOut = new QPushButton("Set OUT (O)", editBox);
+	auto *resetTrim = new QPushButton("Reset trim", editBox);
 	setIn->setToolTip("Start the clip at the playhead");
 	setOut->setToolTip("End the clip at the playhead");
-	trimRow->addWidget(setIn);
-	trimRow->addWidget(setOut);
-	trimRow->addWidget(resetTrim);
-	trimRow->addStretch(1);
-	root->addLayout(trimRow);
-
-	/* Blend */
-	auto *fadeRow = new QHBoxLayout();
-	fadeRow->addWidget(new QLabel("Blend into next clip:", this));
-	d->defaultFade = new QCheckBox("Playlist default", this);
-	d->fadeSpin = new QSpinBox(this);
+	eg->addWidget(setIn, 0, 0);
+	eg->addWidget(setOut, 0, 1);
+	eg->addWidget(resetTrim, 0, 2);
+	d->defaultFade = new QCheckBox("Blend: playlist default", editBox);
+	d->fadeSpin = new QSpinBox(editBox);
 	d->fadeSpin->setRange(0, 10000);
 	d->fadeSpin->setSingleStep(100);
 	d->fadeSpin->setSuffix(" ms");
-	d->fadeSpin->setToolTip("0 = hard cut");
-	fadeRow->addWidget(d->defaultFade);
-	fadeRow->addWidget(d->fadeSpin);
-	fadeRow->addStretch(1);
-	root->addLayout(fadeRow);
+	d->fadeSpin->setToolTip("How long this clip blends into the next. 0 = hard cut");
+	eg->addWidget(d->defaultFade, 1, 0, 1, 2);
+	eg->addWidget(d->fadeSpin, 1, 2);
+	controls->addPanel(editBox);
 
-	/* Markers */
-	auto *markerRow = new QHBoxLayout();
-	auto *addZoom = new QPushButton("Add zoom", this);
-	auto *addSlow = new QPushButton("Add slow-mo", this);
-	auto *delMarker = new QPushButton("Delete marker", this);
+	auto *fxBox = new QGroupBox("Zoom and slow motion", controls);
+	auto *fl = new QVBoxLayout(fxBox);
+	auto *fxBtns = new QGridLayout();
+	auto *addZoom = new QPushButton("Add zoom", fxBox);
+	auto *addSlow = new QPushButton("Add slow-mo", fxBox);
+	auto *delMarker = new QPushButton("Delete marker", fxBox);
 	addZoom->setToolTip("Add a zoom marker at the playhead");
 	addSlow->setToolTip("Add a slow-motion marker at the playhead");
-	markerRow->addWidget(addZoom);
-	markerRow->addWidget(addSlow);
-	markerRow->addWidget(delMarker);
-	markerRow->addStretch(1);
-	root->addLayout(markerRow);
+	fxBtns->addWidget(addZoom, 0, 0);
+	fxBtns->addWidget(addSlow, 0, 1);
+	fxBtns->addWidget(delMarker, 0, 2);
+	fl->addLayout(fxBtns);
 
-	d->markerGroup = new QGroupBox(this);
+	d->markerGroup = new QGroupBox(fxBox);
+	d->markerGroup->setFlat(true);
 	auto *mg = new QVBoxLayout(d->markerGroup);
+	mg->setContentsMargins(0, 4, 0, 0);
 	auto *times = new QHBoxLayout();
 	d->mStart = new QDoubleSpinBox(this);
 	d->mEnd = new QDoubleSpinBox(this);
@@ -1602,7 +2292,7 @@ ReelFlowEditor::ReelFlowEditor(QWidget *parent) : QDialog(parent), d(new ReelFlo
 	mg->addLayout(times);
 
 	d->zoomFields = new QWidget(this);
-	auto *zf = new QHBoxLayout(d->zoomFields);
+	auto *zf = new QGridLayout(d->zoomFields);
 	zf->setContentsMargins(0, 0, 0, 0);
 	d->zoomPct = new QSpinBox(this);
 	d->zoomPct->setRange(100, 400);
@@ -1614,32 +2304,34 @@ ReelFlowEditor::ReelFlowEditor(QWidget *parent) : QDialog(parent), d(new ReelFlo
 		s->setRange(0, 100);
 		s->setSuffix(" %");
 	}
-	zf->addWidget(new QLabel("Zoom", this));
-	zf->addWidget(d->zoomPct);
-	zf->addSpacing(12);
-	zf->addWidget(new QLabel("Focus across", this));
-	zf->addWidget(d->zoomX);
-	zf->addWidget(new QLabel("down", this));
-	zf->addWidget(d->zoomY);
-	zf->addStretch(1);
+	zf->addWidget(new QLabel("Zoom", this), 0, 0);
+	zf->addWidget(d->zoomPct, 0, 1);
+	zf->addWidget(new QLabel("Focus across", this), 1, 0);
+	zf->addWidget(d->zoomX, 1, 1);
+	zf->addWidget(new QLabel("down", this), 1, 2);
+	zf->addWidget(d->zoomY, 1, 3);
+	zf->setColumnStretch(4, 1);
 	mg->addWidget(d->zoomFields);
 
 	d->slowFields = new QWidget(this);
-	auto *sf = new QHBoxLayout(d->slowFields);
+	auto *sf = new QGridLayout(d->slowFields);
 	sf->setContentsMargins(0, 0, 0, 0);
 	d->speedPct = new QSpinBox(this);
 	d->speedPct->setRange(10, 100);
 	d->speedPct->setSingleStep(5);
 	d->speedPct->setSuffix(" % speed");
-	sf->addWidget(new QLabel("Play at", this));
-	sf->addWidget(d->speedPct);
 	d->muteCheck = new QCheckBox("Mute sound while slowed", this);
 	d->muteCheck->setToolTip("Otherwise the sound is slowed down too (lower pitch)");
-	sf->addSpacing(12);
-	sf->addWidget(d->muteCheck);
-	sf->addStretch(1);
+	sf->addWidget(new QLabel("Play at", this), 0, 0);
+	sf->addWidget(d->speedPct, 0, 1);
+	sf->addWidget(d->muteCheck, 1, 0, 1, 2);
+	sf->setColumnStretch(2, 1);
 	mg->addWidget(d->slowFields);
-	root->addWidget(d->markerGroup);
+	fl->addWidget(d->markerGroup);
+	controls->addPanel(fxBox);
+
+	pl->addWidget(controls);
+	pl->addStretch(1);
 
 	/* --- wiring --- */
 	d->timeline->onChanged = [this]() {
@@ -1655,6 +2347,11 @@ ReelFlowEditor::ReelFlowEditor(QWidget *parent) : QDialog(parent), d(new ReelFlo
 	d->sequence->onPick = [this](int index, int64_t ms) {
 		d->pick(index, ms);
 	};
+	d->sequence->forwardKeys = d->timeline;
+	d->sequence->onDelete = [this](int index) {
+		d->removeClip(index);
+	};
+	qApp->installEventFilter(new SpaceKey(this, [this]() { d->togglePlay(); }));
 	/* repaint when thumbnails, waveforms or lengths arrive */
 	RfMediaCache::subscribe(this, [this](const QString &p) {
 		if (p == d->path)
@@ -1676,10 +2373,16 @@ ReelFlowEditor::ReelFlowEditor(QWidget *parent) : QDialog(parent), d(new ReelFlo
 	connect(nextClip, &QToolButton::clicked, this, [step]() { step(1); });
 
 	connect(d->playBtn, &QPushButton::clicked, this, [this]() { d->togglePlay(); });
+	connect(undoBtn, &QPushButton::clicked, this, [this]() { d->timeline->undo(); });
+	connect(redoBtn, &QPushButton::clicked, this, [this]() { d->timeline->redo(); });
+	/* buttons don't keep the keyboard: keys stay with the timeline */
+	for (QPushButton *b : findChildren<QPushButton *>())
+		b->setFocusPolicy(Qt::NoFocus);
 	connect(setIn, &QPushButton::clicked, this, [this]() {
 		TimelineWidget *t = d->timeline;
 		int64_t at = d->currentTime();
 		if (t->duration > 0 && at < t->effectiveOut() - MIN_CLIP_MS) {
+			t->remember();
 			t->inMs = std::max<int64_t>(at, 0);
 			t->update();
 			d->markDirty();
@@ -1689,12 +2392,14 @@ ReelFlowEditor::ReelFlowEditor(QWidget *parent) : QDialog(parent), d(new ReelFlo
 		TimelineWidget *t = d->timeline;
 		int64_t at = d->currentTime();
 		if (t->duration > 0 && at > t->inMs + MIN_CLIP_MS) {
+			t->remember();
 			t->outMs = at >= t->duration - 50 ? 0 : at;
 			t->update();
 			d->markDirty();
 		}
 	});
 	connect(resetTrim, &QPushButton::clicked, this, [this]() {
+		d->timeline->remember();
 		d->timeline->inMs = 0;
 		d->timeline->outMs = 0;
 		d->timeline->update();
@@ -1764,10 +2469,20 @@ void ReelFlowEditor::editClip(const QString &sourceName, const QString &path)
 	if (d->sourceName != sourceName)
 		d->flushSave();
 	d->sourceName = sourceName;
+	d->playThrough = false;
 	d->loadClip(path);
 	if (!d->poll.isActive())
 		d->poll.start(100);
 	show();
 	raise();
 	activateWindow();
+	if (!d->sized) {
+		d->sized = true;
+		/* the controls get what they need (up to 60 %), the preview the rest */
+		QTimer::singleShot(0, this, [this]() {
+			int h = d->split->height();
+			int low = std::min(d->panel->sizeHint().height() + 6, h * 6 / 10);
+			d->split->setSizes({h - low, low});
+		});
+	}
 }

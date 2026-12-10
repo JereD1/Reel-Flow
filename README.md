@@ -9,15 +9,15 @@ An OBS Studio plugin for playing video clips as a playlist, where each clip blen
   - the current clip, a seek bar and the time
   - Prev / Play-Pause / Next / Stop
   - double-click a clip to blend into it
-  - add clips or folders, remove, reorder
+  - add clips or folders (or drop them on the dock), remove (Delete key), reorder
   - blend length and loop
+- **Timeline editor** (double-click a clip in the dock):
+  - the whole playlist on one timeline: drag the playhead between clips, press Delete to remove a clip
+  - preview that plays from the playhead on through the playlist (Space)
+  - trim with IN / OUT handles, split with S, cut pieces out with Delete, undo and redo
+  - zoom points and slow-motion markers that ease in and out
+  - a blend length for each clip
 - Works with OBS media controls and hotkeys.
-
-## Planned
-
-- Timeline editor for each clip
-- Zoom points
-- Slow-motion markers
 
 ## Requirements
 

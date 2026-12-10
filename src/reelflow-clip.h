@@ -21,8 +21,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  * its edits applied.
  *   - frame-accurate In/Out (seeks to the keyframe before, then decodes
  *     forward to the exact frame before showing anything)
- *   - slow-motion ranges (speed changes mid-clip without reopening)
- *   - zoom ranges (a crop filter on the clip, eased in and out)
+ *   - slow-motion ranges (speed eases down and back up, mid-clip)
+ *   - zoom ranges (our own zoom filter on the clip, eased in and out)
+ *   - cut ranges (pieces removed from the middle; playback skips them)
  * Used by the playlist source and by the editor's preview.
  */
 
@@ -37,6 +38,7 @@ extern "C" {
 enum rf_marker_type {
 	RF_MARKER_ZOOM = 0,
 	RF_MARKER_SLOW = 1,
+	RF_MARKER_CUT = 2, /* this part is cut out: playback jumps over it */
 };
 
 struct rf_marker {
@@ -66,6 +68,10 @@ void rf_edit_init(struct rf_edit *edit);
 /* Read one clip's entry from "clip_edits" (NULL obj = defaults). */
 void rf_edit_from_data(struct rf_edit *edit, obs_data_t *obj);
 
+/* Wall-clock ms it takes to play media time from_ms..to_ms with the
+ * edit's slow motion (eased ramps included). */
+double rf_edit_play_ms(const struct rf_edit *edit, int64_t from_ms, int64_t to_ms);
+
 /* Create a clip player. It opens the file, jumps to the In point and shows
  * that frame; with start_paused it then waits for rf_clip_play(). */
 obs_source_t *rf_clip_create(const char *path, const struct rf_edit *edit, bool start_paused);
@@ -87,6 +93,7 @@ void rf_clip_play(obs_source_t *clip, bool play);
 void rf_clip_seek(obs_source_t *clip, int64_t ms);
 
 extern struct obs_source_info reelflow_clip_info;
+extern struct obs_source_info reelflow_zoom_info;
 
 #ifdef __cplusplus
 }

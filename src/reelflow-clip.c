@@ -30,11 +30,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  *     unbuffered); audio is converted to OBS's format and time-stamped on
  *     the same clock. While slowed, audio is stretched (lower pitch) or
  *     muted, per marker.
- *   - Zoom markers drive a private Crop filter on the clip, eased in and
- *     out; whoever renders the clip scales the cropped area back up.
+ *   - Slow motion and zoom ease in and out of each marker. Zoom is drawn
+ *     by a private filter on the clip that scales part of the frame up to
+ *     the full size, following the playback clock between frames.
  */
 
 #include <obs-module.h>
+#include <graphics/vec4.h>
 #include <util/platform.h>
 #include <util/threading.h>
 #include <plugin-support.h>
@@ -88,7 +90,9 @@ void rf_edit_from_data(struct rf_edit *edit, obs_data_t *obj)
 	for (size_t i = 0; i < count && edit->num_markers < RF_MAX_MARKERS; i++) {
 		obs_data_t *mo = obs_data_array_item(arr, i);
 		struct rf_marker m = {0};
-		m.type = strcmp(obs_data_get_string(mo, "type"), "slow") == 0 ? RF_MARKER_SLOW : RF_MARKER_ZOOM;
+		const char *type = obs_data_get_string(mo, "type");
+		m.type = strcmp(type, "slow") == 0 ? RF_MARKER_SLOW
+						   : (strcmp(type, "cut") == 0 ? RF_MARKER_CUT : RF_MARKER_ZOOM);
 		m.start_ms = obs_data_get_int(mo, "start");
 		m.end_ms = obs_data_get_int(mo, "end");
 		m.zoom = obs_data_has_user_value(mo, "zoom") ? obs_data_get_double(mo, "zoom") : 1.5;
@@ -109,20 +113,127 @@ void rf_edit_from_data(struct rf_edit *edit, obs_data_t *obj)
 	obs_data_array_release(arr);
 }
 
-/* Wall-clock ms needed to play media time 0..t, given the slow markers. */
-static double wall_ms(const struct rf_edit *e, int64_t t)
+/* Slow motion and zoom ease in and out over this long (or a third of a
+ * short marker), instead of jumping. */
+#define RAMP_MS 600.0
+
+static double ease(double k)
 {
-	double w = (double)t;
+	k = clampd(k, 0.0, 1.0);
+	return k * k * (3.0 - 2.0 * k); /* smoothstep */
+}
+
+/* 0..1: how far into marker m media time t is (eased in, held, eased out). */
+static double marker_weight(const struct rf_marker *m, double t)
+{
+	double a = (double)m->start_ms, b = (double)m->end_ms;
+	if (t < a || t >= b)
+		return 0.0;
+	double ramp = (b - a) / 3.0 < RAMP_MS ? (b - a) / 3.0 : RAMP_MS;
+	if (ramp <= 0.0)
+		return 1.0;
+	if (t < a + ramp)
+		return ease((t - a) / ramp);
+	if (t > b - ramp)
+		return ease((b - t) / ramp);
+	return 1.0;
+}
+
+/* Playback speed inside slow marker m at media time t. */
+static double marker_speed(const struct rf_marker *m, double t)
+{
+	return 1.0 + (m->speed - 1.0) * marker_weight(m, t);
+}
+
+/* Extra wall time slow marker m adds while playing media range [a, b]. */
+static double slow_extra(const struct rf_marker *m, double a, double b)
+{
+	if (a < (double)m->start_ms)
+		a = (double)m->start_ms;
+	if (b > (double)m->end_ms)
+		b = (double)m->end_ms;
+	if (b <= a)
+		return 0.0;
+	/* Simpson's rule over 1/speed - 1; smooth, so few steps are plenty. */
+	const int n = 32;
+	double h = (b - a) / n;
+	double sum = 0.0;
+	for (int i = 0; i <= n; i++) {
+		double f = 1.0 / marker_speed(m, a + h * i) - 1.0;
+		sum += f * (i == 0 || i == n ? 1.0 : (i % 2 ? 4.0 : 2.0));
+	}
+	return sum * h / 3.0;
+}
+
+/* Wall-clock ms needed to play media time 0..t, given the slow markers. */
+static double wall_ms(const struct rf_edit *e, double t)
+{
+	double w = t;
 	for (size_t i = 0; i < e->num_markers; i++) {
 		const struct rf_marker *m = &e->markers[i];
-		if (m->type != RF_MARKER_SLOW)
-			continue;
-		int64_t a = m->start_ms;
-		int64_t b = m->end_ms < t ? m->end_ms : t;
-		if (b > a)
-			w += (double)(b - a) * (1.0 / m->speed - 1.0);
+		if (m->type == RF_MARKER_SLOW) {
+			w += slow_extra(m, 0.0, t);
+		} else if (m->type == RF_MARKER_CUT) {
+			/* cut pieces take no time at all */
+			double b = (double)m->end_ms < t ? (double)m->end_ms : t;
+			if (b > (double)m->start_ms)
+				w -= b - (double)m->start_ms;
+		}
 	}
 	return w;
+}
+
+/* If media time t is inside a cut piece: where playback continues after it
+ * (following cuts that touch). Otherwise -1. */
+static int64_t cut_end_at(const struct rf_edit *e, int64_t t)
+{
+	int64_t end = -1;
+	for (bool moved = true; moved;) {
+		moved = false;
+		int64_t at = end >= 0 ? end : t;
+		for (size_t i = 0; i < e->num_markers; i++) {
+			const struct rf_marker *m = &e->markers[i];
+			if (m->type == RF_MARKER_CUT && at >= m->start_ms && at < m->end_ms) {
+				end = m->end_ms;
+				moved = true;
+			}
+		}
+	}
+	return end;
+}
+
+/* Where playback of the clip starts: its In point, or after a cut there. */
+static int64_t start_ms(const struct rf_edit *e)
+{
+	int64_t end = cut_end_at(e, e->in_ms);
+	return end >= 0 ? end : e->in_ms;
+}
+
+double rf_edit_play_ms(const struct rf_edit *edit, int64_t from_ms, int64_t to_ms)
+{
+	return wall_ms(edit, (double)to_ms) - wall_ms(edit, (double)from_ms);
+}
+
+/* Media time reached `w` wall ms after media time `from` (inverse of wall_ms). */
+static double media_after(const struct rf_edit *e, double from, double w)
+{
+	if (w <= 0.0)
+		return from;
+	double target = wall_ms(e, from) + w;
+	double lo = from, hi = from + w; /* never faster than normal speed... */
+	for (size_t i = 0; i < e->num_markers; i++) {
+		const struct rf_marker *m = &e->markers[i];
+		if (m->type == RF_MARKER_CUT && (double)m->end_ms > from)
+			hi += (double)(m->end_ms - m->start_ms); /* ...except over cuts */
+	}
+	for (int i = 0; i < 24 && hi - lo > 0.05; i++) {
+		double mid = (lo + hi) * 0.5;
+		if (wall_ms(e, mid) < target)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	return (lo + hi) * 0.5;
 }
 
 static const struct rf_marker *slow_at(const struct rf_edit *e, int64_t t)
@@ -135,26 +246,16 @@ static const struct rf_marker *slow_at(const struct rf_edit *e, int64_t t)
 	return NULL;
 }
 
-static double ease(double k)
-{
-	k = clampd(k, 0.0, 1.0);
-	return k * k * (3.0 - 2.0 * k); /* smoothstep */
-}
-
 /* Zoom factor and focus at media time t (1.0 = no zoom). */
-static double zoom_at(const struct rf_edit *e, int64_t t, double *fx, double *fy)
+static double zoom_at(const struct rf_edit *e, double t, double *fx, double *fy)
 {
 	for (size_t i = 0; i < e->num_markers; i++) {
 		const struct rf_marker *m = &e->markers[i];
-		if (m->type != RF_MARKER_ZOOM || t < m->start_ms || t >= m->end_ms)
+		if (m->type != RF_MARKER_ZOOM)
 			continue;
-		int64_t len = m->end_ms - m->start_ms;
-		int64_t ramp = len / 3 < 500 ? len / 3 : 500;
-		double k = 1.0;
-		if (ramp > 0 && t < m->start_ms + ramp)
-			k = ease((double)(t - m->start_ms) / (double)ramp);
-		else if (ramp > 0 && t > m->end_ms - ramp)
-			k = ease((double)(m->end_ms - t) / (double)ramp);
+		double k = marker_weight(m, t);
+		if (k <= 0.0)
+			continue;
 		*fx = m->x;
 		*fy = m->y;
 		return 1.0 + (m->zoom - 1.0) * k;
@@ -167,7 +268,7 @@ static double zoom_at(const struct rf_edit *e, int64_t t, double *fx, double *fy
 
 struct rf_clip {
 	obs_source_t *source;
-	obs_source_t *crop;
+	obs_source_t *zoom; /* our zoom filter on the clip */
 	char *path;
 
 	pthread_mutex_t mutex; /* guards the fields down to `anchor_media` */
@@ -210,9 +311,6 @@ struct rf_clip {
 	int sws_w, sws_h;
 	uint32_t out_rate;
 	size_t out_ch;
-
-	/* zoom (graphics thread) */
-	int crop_l, crop_t, crop_r, crop_b;
 };
 
 static void wake_thread(struct rf_clip *c)
@@ -315,7 +413,7 @@ static int64_t frame_ms(struct rf_clip *c, AVFrame *f, int idx)
 /* os time at which media time t is due. Call with mutex held. */
 static uint64_t due_ns(struct rf_clip *c, int64_t t)
 {
-	double delta = wall_ms(&c->edit, t) - wall_ms(&c->edit, c->anchor_media);
+	double delta = wall_ms(&c->edit, (double)t) - wall_ms(&c->edit, (double)c->anchor_media);
 	int64_t ns = (int64_t)c->anchor_sys + (int64_t)(delta * 1000000.0);
 	return ns > 0 ? (uint64_t)ns : 0;
 }
@@ -451,10 +549,26 @@ static void output_audio(struct rf_clip *c, AVFrame *f)
 
 	pthread_mutex_lock(&c->mutex);
 	struct rf_edit *e = &c->edit;
-	bool outside = t < e->in_ms || (e->out_ms > 0 && t >= e->out_ms);
+	bool outside = t < e->in_ms || (e->out_ms > 0 && t >= e->out_ms) || cut_end_at(e, t) >= 0;
 	const struct rf_marker *slow = slow_at(e, t);
-	double speed = slow ? slow->speed : 1.0;
 	bool mute = slow && slow->mute;
+	/* Average speed over this block of sound, so the pitch glides through
+	 * the slow-motion ramps instead of jumping. */
+	double speed = 1.0;
+	if (slow && f->sample_rate > 0 && f->nb_samples > 0) {
+		double len = (double)f->nb_samples * 1000.0 / (double)f->sample_rate;
+		double wall = wall_ms(e, (double)t + len) - wall_ms(e, (double)t);
+		if (wall > 0.0)
+			speed = clampd(len / wall, 0.1, 1.0);
+	}
+	/* Just resumed (or started after opening paused): the anchor is from
+	 * when it stopped, so sound decoded before the next picture would be
+	 * stamped in the past. Restart the clock from now, as the picture will. */
+	if (c->reanchor && !c->paused) {
+		c->anchor_sys = os_gettime_ns();
+		c->anchor_media = c->cur_ms;
+		c->reanchor = false;
+	}
 	uint64_t ts = due_ns(c, t);
 	pthread_mutex_unlock(&c->mutex);
 
@@ -681,6 +795,22 @@ static bool decode_step(struct rf_clip *c)
 	if (eof || ctx == c->vctx) {
 		while (avcodec_receive_frame(c->vctx, c->frame) == 0) {
 			int64_t t = frame_ms(c, c->frame, c->vidx);
+			/* Inside a cut piece: jump to where it ends (or stop, if
+			 * the cut runs to the Out point). */
+			pthread_mutex_lock(&c->mutex);
+			int64_t skip_to = cut_end_at(&c->edit, t);
+			bool past_out = skip_to >= 0 && ((c->edit.out_ms > 0 && skip_to >= c->edit.out_ms) ||
+							 (c->duration_ms > 0 && skip_to >= c->duration_ms));
+			if (skip_to >= 0 && !past_out && c->seek_req < 0)
+				c->seek_req = skip_to;
+			pthread_mutex_unlock(&c->mutex);
+			if (skip_to >= 0) {
+				av_frame_unref(c->frame);
+				if (past_out)
+					set_ended(c);
+				return false;
+			}
+
 			uint64_t ts = 0;
 			enum wait_result w = wait_until_due(c, t, &ts);
 			if (w != WAIT_SHOW) {
@@ -714,7 +844,7 @@ static void *clip_thread(void *data)
 	}
 
 	pthread_mutex_lock(&c->mutex);
-	int64_t start = c->edit.in_ms;
+	int64_t start = start_ms(&c->edit);
 	pthread_mutex_unlock(&c->mutex);
 	do_seek(c, start);
 
@@ -744,51 +874,130 @@ static void *clip_thread(void *data)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Zoom (Crop filter)                                                        */
+/* Zoom (ReelFlow's own filter)                                              */
+
+/* A private filter on each clip that shows part of the picture scaled up to
+ * the full frame. Unlike a crop, the clip keeps its size and the view moves
+ * by fractions of a pixel, so zooms glide instead of stepping. */
+struct rf_zoom {
+	obs_source_t *source;
+	gs_texrender_t *tex;
+	/* set by the clip's video_tick, read when rendering (graphics thread) */
+	double z, fx, fy;
+};
+
+static const char *zoom_get_name(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	return "ReelFlow Zoom";
+}
+
+static void *zoom_create(obs_data_t *settings, obs_source_t *source)
+{
+	UNUSED_PARAMETER(settings);
+	struct rf_zoom *zf = bzalloc(sizeof(*zf));
+	zf->source = source;
+	zf->z = 1.0;
+	zf->fx = zf->fy = 0.5;
+	return zf;
+}
+
+static void zoom_destroy(void *data)
+{
+	struct rf_zoom *zf = data;
+	obs_enter_graphics();
+	gs_texrender_destroy(zf->tex);
+	obs_leave_graphics();
+	bfree(zf);
+}
+
+static void zoom_render(void *data, gs_effect_t *effect)
+{
+	UNUSED_PARAMETER(effect);
+	struct rf_zoom *zf = data;
+	obs_source_t *target = obs_filter_get_target(zf->source);
+	uint32_t w = target ? obs_source_get_base_width(target) : 0;
+	uint32_t h = target ? obs_source_get_base_height(target) : 0;
+	double z = zf->z;
+	if (!w || !h || z <= 1.0005) {
+		obs_source_skip_video_filter(zf->source);
+		return;
+	}
+
+	/* The part of the frame on show, kept inside the picture. */
+	double vw = (double)w / z, vh = (double)h / z;
+	double left = clampd(zf->fx * w - vw / 2.0, 0.0, w - vw);
+	double top = clampd(zf->fy * h - vh / 2.0, 0.0, h - vh);
+
+	if (!zf->tex)
+		zf->tex = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	gs_texrender_reset(zf->tex);
+	if (!gs_texrender_begin(zf->tex, w, h)) {
+		obs_source_skip_video_filter(zf->source);
+		return;
+	}
+
+	struct vec4 clear;
+	vec4_zero(&clear);
+	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+	/* Look at only that part: drawing the whole frame then fills the
+	 * texture with it, scaled up with filtering. */
+	gs_ortho((float)left, (float)(left + vw), (float)top, (float)(top + vh), -100.0f, 100.0f);
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+	if (obs_source_process_filter_begin(zf->source, GS_RGBA, OBS_ALLOW_DIRECT_RENDERING))
+		obs_source_process_filter_end(zf->source, obs_get_base_effect(OBS_EFFECT_DEFAULT), w, h);
+	gs_blend_state_pop();
+	gs_texrender_end(zf->tex);
+
+	gs_texture_t *tex = gs_texrender_get_texture(zf->tex);
+	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *image = gs_effect_get_param_by_name(def, "image");
+	const bool prev_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(true);
+	gs_effect_set_texture_srgb(image, tex);
+	while (gs_effect_loop(def, "Draw"))
+		gs_draw_sprite(tex, 0, w, h);
+	gs_enable_framebuffer_srgb(prev_srgb);
+}
+
+struct obs_source_info reelflow_zoom_info = {
+	.id = "reelflow_zoom_filter",
+	.type = OBS_SOURCE_TYPE_FILTER,
+	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CAP_DISABLED,
+	.get_name = zoom_get_name,
+	.create = zoom_create,
+	.destroy = zoom_destroy,
+	.video_render = zoom_render,
+};
+
+/* Media time on screen right now, between decoded frames: from the
+ * playback clock, so zooms move every rendered frame, even in slow motion. */
+static double smooth_time(struct rf_clip *c)
+{
+	double cur = (double)c->cur_ms;
+	if (c->paused || c->reanchor || !c->ready || c->ended)
+		return cur;
+	uint64_t now = os_gettime_ns();
+	if (now <= c->anchor_sys)
+		return cur;
+	double t = media_after(&c->edit, (double)c->anchor_media, (double)(now - c->anchor_sys) / 1000000.0);
+	/* never ahead of the picture by more than a frame or two */
+	return clampd(t, cur, cur + 80.0);
+}
 
 static void update_zoom(struct rf_clip *c)
 {
-	if (!c->crop)
+	struct rf_zoom *zf = c->zoom ? obs_obj_get_data(c->zoom) : NULL;
+	if (!zf)
 		return;
-	uint32_t w = obs_source_get_base_width(c->source);
-	uint32_t h = obs_source_get_base_height(c->source);
-	if (!w || !h)
-		return;
-
 	pthread_mutex_lock(&c->mutex);
 	double fx = 0.5, fy = 0.5;
-	double z = zoom_at(&c->edit, c->cur_ms, &fx, &fy);
+	double z = zoom_at(&c->edit, smooth_time(c), &fx, &fy);
 	pthread_mutex_unlock(&c->mutex);
-
-	int l = 0, t = 0, r = 0, b = 0;
-	if (z > 1.001) {
-		double vw = w / z, vh = h / z;
-		double left = clampd(fx * w - vw / 2.0, 0.0, w - vw);
-		double top = clampd(fy * h - vh / 2.0, 0.0, h - vh);
-		l = (int)(left + 0.5);
-		t = (int)(top + 0.5);
-		r = (int)w - l - (int)(vw + 0.5);
-		b = (int)h - t - (int)(vh + 0.5);
-		if (r < 0)
-			r = 0;
-		if (b < 0)
-			b = 0;
-	}
-	if (l == c->crop_l && t == c->crop_t && r == c->crop_r && b == c->crop_b)
-		return;
-	c->crop_l = l;
-	c->crop_t = t;
-	c->crop_r = r;
-	c->crop_b = b;
-
-	obs_data_t *s = obs_data_create();
-	obs_data_set_bool(s, "relative", true);
-	obs_data_set_int(s, "left", l);
-	obs_data_set_int(s, "top", t);
-	obs_data_set_int(s, "right", r);
-	obs_data_set_int(s, "bottom", b);
-	obs_source_update(c->crop, s);
-	obs_data_release(s);
+	zf->z = z;
+	zf->fx = fx;
+	zf->fy = fy;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -823,9 +1032,9 @@ static void clip_destroy(void *data)
 		wake_thread(c);
 		pthread_join(c->thread, NULL);
 	}
-	if (c->crop) {
-		obs_source_filter_remove(c->source, c->crop);
-		obs_source_release(c->crop);
+	if (c->zoom) {
+		obs_source_filter_remove(c->source, c->zoom);
+		obs_source_release(c->zoom);
 	}
 	os_event_destroy(c->wake);
 	pthread_mutex_destroy(&c->mutex);
@@ -846,8 +1055,8 @@ static void clip_play_pause(void *data, bool pause)
 	c->paused = pause;
 	if (!pause) {
 		c->reanchor = true;
-		if (c->ended)
-			c->seek_req = c->edit.in_ms; /* play again from the start */
+		if (c->ended && c->seek_req < 0)
+			c->seek_req = start_ms(&c->edit); /* play again from the start */
 	}
 	pthread_mutex_unlock(&c->mutex);
 	wake_thread(c);
@@ -857,7 +1066,7 @@ static void clip_restart(void *data)
 {
 	struct rf_clip *c = data;
 	pthread_mutex_lock(&c->mutex);
-	c->seek_req = c->edit.in_ms;
+	c->seek_req = start_ms(&c->edit);
 	c->paused = false;
 	c->reanchor = true;
 	pthread_mutex_unlock(&c->mutex);
@@ -869,7 +1078,7 @@ static void clip_stop(void *data)
 	struct rf_clip *c = data;
 	pthread_mutex_lock(&c->mutex);
 	c->paused = true;
-	c->seek_req = c->edit.in_ms;
+	c->seek_req = start_ms(&c->edit);
 	pthread_mutex_unlock(&c->mutex);
 	wake_thread(c);
 }
@@ -957,12 +1166,9 @@ obs_source_t *rf_clip_create(const char *path, const struct rf_edit *edit, bool 
 	c->paused = start_paused;
 	c->reanchor = true;
 
-	obs_data_t *cs = obs_data_create();
-	obs_data_set_bool(cs, "relative", true);
-	c->crop = obs_source_create_private("crop_filter", "reelflow-zoom", cs);
-	obs_data_release(cs);
-	if (c->crop)
-		obs_source_filter_add(src, c->crop);
+	c->zoom = obs_source_create_private(reelflow_zoom_info.id, "reelflow-zoom", NULL);
+	if (c->zoom)
+		obs_source_filter_add(src, c->zoom);
 
 	c->thread_ok = pthread_create(&c->thread, NULL, clip_thread, c) == 0;
 	if (!c->thread_ok)

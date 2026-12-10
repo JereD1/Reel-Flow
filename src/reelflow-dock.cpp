@@ -54,6 +54,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QPainterPath>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QShortcut>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStyledItemDelegate>
@@ -603,6 +604,8 @@ ReelFlowDock::ReelFlowDock(QWidget *parent) : QWidget(parent)
 	list->setToolTip("Tick the clips to play; unticked clips are skipped.\n"
 			 "Double-click a clip to open it in the timeline editor.");
 	root->addWidget(list, 1);
+	auto *delKey = new QShortcut(QKeySequence::Delete, list, nullptr, nullptr, Qt::WidgetShortcut);
+	connect(delKey, &QShortcut::activated, this, [this]() { removeSelected(); });
 
 	emptyLabel = new QLabel("No clips yet.\nClick + or drop video files here.", this);
 	emptyLabel->setObjectName("rfEmpty");

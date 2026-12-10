@@ -29,8 +29,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  *     the blend point arrives, it starts playing and the transition fades
  *     the picture from the current clip to it.
  *   - Sound: each clip's decoded audio is captured (audio capture callback)
- *     and re-output as this source's own audio. During a blend the outgoing
- *     clip's audio is faded out and mixed into the incoming clip's audio
+ *     and re-output as this source's own audio. Clips decode sound ahead of
+ *     time, so it is queued and handed on only shortly before it is due.
+ *     During a blend both clips' queues are mixed on one time line: the
+ *     outgoing clip fades out to silence while the incoming one fades in
  *     (equal-power curve). Doing it this way makes ReelFlow behave like a
  *     normal Media Source: Audio Mixer entry, monitoring, filters, tracks.
  *   - All playlist switching happens in video_tick (graphics thread). UI
@@ -43,6 +45,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h>
+#include <util/util_uint64.h>
 #include <plugin-support.h>
 
 #include "reelflow-clip.h"
@@ -58,6 +61,23 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 /* Open the next clip this long before it is needed. */
 #define PRELOAD_MS 2000
+
+/* Clips decode their sound up to a second before it plays. We hold it and
+ * hand it to OBS only this far ahead of its time, so a blend that starts
+ * now can still fade sound that is due later. */
+#define AUDIO_AHEAD_NS 80000000ULL
+/* While blending, wait for the other clip's sound until this close to the
+ * deadline before mixing without it. */
+#define AUDIO_WAIT_NS 20000000ULL
+/* Timestamps closer than this count as continuous. */
+#define AUDIO_JITTER_NS 10000000ULL
+
+/* Sound in a clip's own time line: planar float, contiguous from `ts`. */
+struct afifo {
+	struct deque ch[MAX_AUDIO_CHANNELS];
+	uint64_t ts; /* timestamp of the first sample */
+	size_t frames;
+};
 
 #define T_(s) obs_module_text(s)
 
@@ -95,17 +115,27 @@ struct reelflow {
 	size_t request_index; /* target for REQ_SELECT */
 	int consecutive_errors;
 
-	volatile bool transitioning;
+	/* When the running blend ends (os_gettime_ns). We time it ourselves:
+	 * OBS's "transition_stop" waits for the transition's sound too, which
+	 * OBS only processes while the source is live, so in Studio Mode's
+	 * Preview it would never come and the playlist would stall. */
+	uint64_t blend_end;
 
 	/* audio (guarded by audio_mutex; never call into OBS's audio capture
 	 * add/remove functions while holding it) */
 	pthread_mutex_t audio_mutex;
-	obs_source_t *a_lead;                      /* clip whose audio is output (ref held via cur) */
-	obs_source_t *a_out;                       /* clip fading out (we hold this ref) */
-	uint64_t fade_start, fade_end;             /* os_gettime_ns() */
-	struct deque out_fifo[MAX_AUDIO_CHANNELS]; /* faded-out samples waiting to be mixed */
+	obs_source_t *a_lead; /* clip whose sound plays (ref held via cur) */
+	obs_source_t *a_out;  /* clip fading out (we hold this ref) */
+	bool fading;
+	uint64_t fade_start, fade_end; /* audio timestamps (os_gettime_ns) */
+	struct afifo lead, out;        /* sound waiting until it is nearly due */
+	uint64_t emit_ts;              /* timestamp of the next sample we output; 0 = none yet */
+	size_t channels;
+	uint32_t rate;
 	DARRAY(float) mixbuf[MAX_AUDIO_CHANNELS];
 	DARRAY(float) tmpbuf;
+	DARRAY(float) gain_in;
+	DARRAY(float) gain_out;
 	uint32_t width, height;
 };
 
@@ -191,15 +221,237 @@ static int fade_for(struct reelflow *cd, size_t index)
 /* Audio                                                                     */
 
 #define HALF_PI 1.57079632679f
+#define MIX_MAX_FRAMES 2048
+/* Sound older than this is dropped rather than played late. */
+#define AUDIO_STALE_NS 500000000ULL
+/* A longer hole in a clip's sound starts its queue over. */
+#define AUDIO_GAP_NS 500000000ULL
 
-static void clear_fifo(struct reelflow *cd)
+static inline uint64_t frames_to_ns(size_t frames, uint32_t rate)
+{
+	return util_mul_div64(frames, 1000000000ULL, rate);
+}
+
+static inline size_t ns_to_frames(uint64_t ns, uint32_t rate)
+{
+	return (size_t)util_mul_div64(ns, rate, 1000000000ULL);
+}
+
+static void afifo_clear(struct afifo *f)
 {
 	for (size_t ch = 0; ch < MAX_AUDIO_CHANNELS; ch++)
-		deque_free(&cd->out_fifo[ch]);
+		deque_free(&f->ch[ch]);
+	f->frames = 0;
+	f->ts = 0;
+}
+
+static uint64_t afifo_end(const struct afifo *f, uint32_t rate)
+{
+	return f->ts + frames_to_ns(f->frames, rate);
+}
+
+/* Take up to n frames off the front into dst[ch], or throw them away. */
+static void afifo_pop(struct afifo *f, size_t channels, uint32_t rate, float **dst, size_t n)
+{
+	if (n > f->frames)
+		n = f->frames;
+	if (!n)
+		return;
+	for (size_t ch = 0; ch < channels; ch++)
+		deque_pop_front(&f->ch[ch], dst ? dst[ch] : NULL, n * sizeof(float));
+	f->ts += frames_to_ns(n, rate);
+	f->frames -= n;
+}
+
+/* Throw away everything due before ts. */
+static void afifo_trim(struct afifo *f, size_t channels, uint32_t rate, uint64_t ts)
+{
+	if (f->frames && f->ts < ts)
+		afifo_pop(f, channels, rate, NULL, ns_to_frames(ts - f->ts, rate));
+}
+
+static void afifo_push(struct afifo *f, size_t channels, uint32_t rate, const struct audio_data *ad)
+{
+	uint64_t ts = ad->timestamp;
+	if (f->frames) {
+		uint64_t end = afifo_end(f, rate);
+		if (ts + AUDIO_JITTER_NS < end || ts > end + AUDIO_GAP_NS) {
+			afifo_clear(f); /* jumped back (seek) or a long hole: start over */
+		} else if (ts > end + AUDIO_JITTER_NS) {
+			size_t pad = ns_to_frames(ts - end, rate); /* short hole: silence */
+			for (size_t ch = 0; ch < channels; ch++)
+				deque_push_back_zero(&f->ch[ch], pad * sizeof(float));
+			f->frames += pad;
+		}
+	}
+	if (!f->frames)
+		f->ts = ts;
+	for (size_t ch = 0; ch < channels; ch++) {
+		if (ad->data[ch])
+			deque_push_back(&f->ch[ch], ad->data[ch], ad->frames * sizeof(float));
+		else
+			deque_push_back_zero(&f->ch[ch], ad->frames * sizeof(float));
+	}
+	f->frames += ad->frames;
+
+	/* never hold more than a few seconds */
+	size_t cap = (size_t)rate * 3;
+	if (f->frames > cap)
+		afifo_pop(f, channels, rate, NULL, f->frames - cap);
+}
+
+static void size_mixbuf(struct reelflow *cd, size_t n)
+{
+	for (size_t ch = 0; ch < cd->channels; ch++)
+		da_resize(cd->mixbuf[ch], n);
+	da_resize(cd->tmpbuf, n);
+	da_resize(cd->gain_in, n);
+	da_resize(cd->gain_out, n);
+}
+
+static void emit_audio(struct reelflow *cd, size_t n, uint64_t ts)
+{
+	struct obs_source_audio out = {0};
+	for (size_t ch = 0; ch < cd->channels; ch++)
+		out.data[ch] = (const uint8_t *)cd->mixbuf[ch].array;
+	out.frames = (uint32_t)n;
+	out.speakers = (enum speaker_layout)cd->channels;
+	out.format = AUDIO_FORMAT_FLOAT_PLANAR;
+	out.samples_per_sec = cd->rate;
+	out.timestamp = ts;
+	obs_source_output_audio(cd->source, &out);
+}
+
+/* Add f's sound for the n frames starting at t0 into mixbuf, times gain. */
+static void mix_from(struct reelflow *cd, struct afifo *f, uint64_t t0, size_t n, const float *gain)
+{
+	if (!f->frames)
+		return;
+	size_t off = f->ts > t0 ? ns_to_frames(f->ts - t0, cd->rate) : 0;
+	if (off >= n)
+		return;
+	size_t take = n - off < f->frames ? n - off : f->frames;
+	float *tmp = cd->tmpbuf.array;
+	for (size_t ch = 0; ch < cd->channels; ch++) {
+		deque_pop_front(&f->ch[ch], tmp, take * sizeof(float));
+		float *m = cd->mixbuf[ch].array + off;
+		const float *g = gain + off;
+		for (size_t i = 0; i < take; i++)
+			m[i] += tmp[i] * g[i];
+	}
+	f->ts += frames_to_ns(take, cd->rate);
+	f->frames -= take;
+}
+
+/* Blend n frames from emit_ts: new clip in (sin), old clip out (cos). */
+static void mix_chunk(struct reelflow *cd, size_t n)
+{
+	uint64_t t0 = cd->emit_ts;
+	size_mixbuf(cd, n);
+	for (size_t ch = 0; ch < cd->channels; ch++)
+		memset(cd->mixbuf[ch].array, 0, n * sizeof(float));
+
+	double span = (double)(cd->fade_end - cd->fade_start);
+	double step = 1000000000.0 / (double)cd->rate;
+	double rel = (double)(int64_t)(t0 - cd->fade_start);
+	for (size_t i = 0; i < n; i++) {
+		double x = span > 0.0 ? (rel + (double)i * step) / span : 1.0;
+		if (x < 0.0)
+			x = 0.0;
+		float a = (float)(x > 1.0 ? 1.0 : x) * HALF_PI;
+		cd->gain_in.array[i] = sinf(a);
+		cd->gain_out.array[i] = x >= 1.0 ? 0.0f : cosf(a);
+	}
+
+	mix_from(cd, &cd->lead, t0, n, cd->gain_in.array);
+	mix_from(cd, &cd->out, t0, n, cd->gain_out.array);
+	emit_audio(cd, n, t0);
+	cd->emit_ts = t0 + frames_to_ns(n, cd->rate);
+}
+
+/* Hand OBS the sound that is due within AUDIO_AHEAD_NS. audio_mutex held. */
+static void pump_audio(struct reelflow *cd, uint64_t now)
+{
+	size_t channels = cd->channels;
+	uint32_t rate = cd->rate;
+	if (!channels || !rate)
+		return;
+
+	uint64_t limit = now + AUDIO_AHEAD_NS;
+	uint64_t stale = now > AUDIO_STALE_NS ? now - AUDIO_STALE_NS : 0;
+	afifo_trim(&cd->lead, channels, rate, stale);
+	afifo_trim(&cd->out, channels, rate, stale);
+	if (cd->emit_ts && cd->emit_ts < stale)
+		cd->emit_ts = 0;
+
+	if (!cd->fading) {
+		/* One clip: pass its sound through, never overlapping what went out. */
+		if (cd->emit_ts)
+			afifo_trim(&cd->lead, channels, rate, cd->emit_ts);
+		while (cd->lead.frames && cd->lead.ts < limit) {
+			size_t n = ns_to_frames(limit - cd->lead.ts, rate);
+			if (n > cd->lead.frames)
+				n = cd->lead.frames;
+			if (n > MIX_MAX_FRAMES)
+				n = MIX_MAX_FRAMES;
+			if (!n)
+				break;
+			uint64_t ts = cd->lead.ts;
+			size_mixbuf(cd, n);
+			float *dst[MAX_AUDIO_CHANNELS];
+			for (size_t ch = 0; ch < channels; ch++)
+				dst[ch] = cd->mixbuf[ch].array;
+			afifo_pop(&cd->lead, channels, rate, dst, n);
+			emit_audio(cd, n, ts);
+			cd->emit_ts = cd->lead.ts;
+		}
+		return;
+	}
+
+	/* Blending: mix both clips on one time line. Wait for a clip's sound
+	 * while there is time; once a moment is nearly due, mix without it. */
+	if (!cd->emit_ts)
+		cd->emit_ts = now;
+	afifo_trim(&cd->lead, channels, rate, cd->emit_ts);
+	afifo_trim(&cd->out, channels, rate, cd->emit_ts);
+	uint64_t may_fill = now + AUDIO_WAIT_NS;
+
+	while (cd->emit_ts < limit) {
+		uint64_t t0 = cd->emit_ts;
+		uint64_t end = limit;
+
+		uint64_t lead_end = cd->lead.frames ? afifo_end(&cd->lead, rate) : t0;
+		if (lead_end < end) {
+			uint64_t e = lead_end > may_fill ? lead_end : may_fill;
+			if (e < end)
+				end = e;
+		}
+		if (t0 < cd->fade_end) {
+			uint64_t out_end = cd->out.frames ? afifo_end(&cd->out, rate) : t0;
+			if (out_end < cd->fade_end && out_end < end) {
+				uint64_t e = out_end > may_fill ? out_end : may_fill;
+				if (e < end)
+					end = e;
+			}
+		}
+
+		size_t n = end > t0 ? ns_to_frames(end - t0, rate) : 0;
+		if (n > MIX_MAX_FRAMES)
+			n = MIX_MAX_FRAMES;
+		if (!n)
+			break;
+		mix_chunk(cd, n);
+	}
+
+	if (cd->emit_ts >= cd->fade_end) {
+		cd->fading = false; /* the old clip is silent now */
+		afifo_clear(&cd->out);
+	}
 }
 
 /* Called from each clip's media thread with its decoded audio, already in
- * OBS's output format (float planar, output sample rate and channels). */
+ * OBS's output format (float planar, output sample rate and channels). The
+ * clip sends it up to a second early; it waits here until nearly due. */
 static void clip_audio_cb(void *param, obs_source_t *src, const struct audio_data *ad, bool muted)
 {
 	UNUSED_PARAMETER(muted);
@@ -207,73 +459,18 @@ static void clip_audio_cb(void *param, obs_source_t *src, const struct audio_dat
 	audio_t *audio = obs_get_audio();
 	size_t channels = audio_output_get_channels(audio);
 	uint32_t rate = audio_output_get_sample_rate(audio);
-	uint32_t frames = ad->frames;
 
-	if (!frames || channels > MAX_AUDIO_CHANNELS)
+	if (!ad->frames || !rate || !channels || channels > MAX_AUDIO_CHANNELS)
 		return;
 
 	pthread_mutex_lock(&cd->audio_mutex);
-
-	uint64_t now = os_gettime_ns();
-	bool fading = cd->a_out != NULL;
-	float t = 1.0f;
-	if (fading && cd->fade_end > cd->fade_start) {
-		t = now <= cd->fade_start
-			    ? 0.0f
-			    : (float)((double)(now - cd->fade_start) / (double)(cd->fade_end - cd->fade_start));
-		if (t > 1.0f)
-			t = 1.0f;
-	}
-
-	if (fading && src == cd->a_out) {
-		/* Outgoing clip: fade out and queue for mixing. */
-		float g = cosf(t * HALF_PI);
-		da_resize(cd->tmpbuf, frames);
-		for (size_t ch = 0; ch < channels; ch++) {
-			const float *in = (const float *)ad->data[ch];
-			for (uint32_t i = 0; i < frames; i++)
-				cd->tmpbuf.array[i] = in ? in[i] * g : 0.0f;
-			deque_push_back(&cd->out_fifo[ch], cd->tmpbuf.array, frames * sizeof(float));
-
-			/* never let it lag behind by more than half a second */
-			size_t max = (rate / 2) * sizeof(float);
-			if (cd->out_fifo[ch].size > max)
-				deque_pop_front(&cd->out_fifo[ch], NULL, cd->out_fifo[ch].size - max);
-		}
-
-	} else if (src == cd->a_lead) {
-		/* Current clip: fade in (if blending), mix in the outgoing clip,
-		 * and output as ReelFlow's audio. */
-		float g = fading ? sinf(t * HALF_PI) : 1.0f;
-		size_t avail = fading ? cd->out_fifo[0].size / sizeof(float) : 0;
-		size_t take = avail < frames ? avail : frames;
-
-		struct obs_source_audio out = {0};
-		da_resize(cd->tmpbuf, frames);
-		for (size_t ch = 0; ch < channels; ch++) {
-			da_resize(cd->mixbuf[ch], frames);
-			float *m = cd->mixbuf[ch].array;
-			const float *in = (const float *)ad->data[ch];
-			for (uint32_t i = 0; i < frames; i++)
-				m[i] = in ? in[i] * g : 0.0f;
-
-			if (take) {
-				deque_pop_front(&cd->out_fifo[ch], cd->tmpbuf.array, take * sizeof(float));
-				for (size_t i = 0; i < take; i++)
-					m[i] += cd->tmpbuf.array[i];
-			}
-
-			out.data[ch] = (const uint8_t *)m;
-		}
-
-		out.frames = frames;
-		out.speakers = (enum speaker_layout)channels;
-		out.format = AUDIO_FORMAT_FLOAT_PLANAR;
-		out.samples_per_sec = rate;
-		out.timestamp = ad->timestamp;
-		obs_source_output_audio(cd->source, &out);
-	}
-
+	cd->channels = channels;
+	cd->rate = rate;
+	if (src == cd->a_lead)
+		afifo_push(&cd->lead, channels, rate, ad);
+	else if (src == cd->a_out && cd->fading)
+		afifo_push(&cd->out, channels, rate, ad);
+	pump_audio(cd, os_gettime_ns());
 	pthread_mutex_unlock(&cd->audio_mutex);
 }
 
@@ -283,7 +480,8 @@ static void drop_outgoing_audio(struct reelflow *cd)
 	pthread_mutex_lock(&cd->audio_mutex);
 	obs_source_t *out = cd->a_out;
 	cd->a_out = NULL;
-	clear_fifo(cd);
+	cd->fading = false;
+	afifo_clear(&cd->out);
 	pthread_mutex_unlock(&cd->audio_mutex);
 
 	if (out) {
@@ -297,6 +495,8 @@ static void drop_lead_audio(struct reelflow *cd)
 {
 	pthread_mutex_lock(&cd->audio_mutex);
 	cd->a_lead = NULL;
+	afifo_clear(&cd->lead);
+	cd->emit_ts = 0;
 	pthread_mutex_unlock(&cd->audio_mutex);
 	if (cd->cur)
 		obs_source_remove_audio_capture_callback(cd->cur, clip_audio_cb, cd);
@@ -344,25 +544,38 @@ static void show_pending(struct reelflow *cd, int fade_ms)
 	rf_clip_play(next, true);
 
 	if (fade) {
-		os_atomic_set_bool(&cd->transitioning, true);
+		cd->blend_end = os_gettime_ns() + (uint64_t)fade_ms * 1000000ULL;
 		if (!obs_transition_start(cd->transition, OBS_TRANSITION_MODE_AUTO, (uint32_t)fade_ms, next)) {
-			os_atomic_set_bool(&cd->transitioning, false);
+			cd->blend_end = 0;
 			obs_transition_set(cd->transition, next);
 		}
 	} else {
+		cd->blend_end = 0;
 		obs_transition_set(cd->transition, next);
 	}
 
 	/* Audio: the new clip leads; the old one fades out (or stops at once). */
 	obs_source_t *old = cd->cur;
 	pthread_mutex_lock(&cd->audio_mutex);
+	uint64_t now = os_gettime_ns();
+	pump_audio(cd, now); /* hand over what is due before switching */
 	cd->a_lead = next;
 	if (fade) {
-		uint64_t now = os_gettime_ns();
+		/* The old clip's sound not yet handed to OBS (it decodes ahead,
+		 * often right up to its Out point) moves to the fade-out queue.
+		 * The fade starts where our output stands, so all of it is faded. */
+		struct afifo empty = cd->out; /* cleared by drop_outgoing_audio */
+		cd->out = cd->lead;
+		cd->lead = empty;
 		cd->a_out = old; /* our reference moves to a_out */
-		cd->fade_start = now;
-		cd->fade_end = now + (uint64_t)fade_ms * 1000000ULL;
+		cd->fading = true;
+		cd->fade_start = cd->emit_ts > now ? cd->emit_ts : now;
+		cd->fade_end = cd->fade_start + (uint64_t)fade_ms * 1000000ULL;
+		if (!cd->emit_ts)
+			cd->emit_ts = cd->fade_start;
 		old = NULL;
+	} else {
+		afifo_clear(&cd->lead); /* hard cut */
 	}
 	pthread_mutex_unlock(&cd->audio_mutex);
 
@@ -451,11 +664,10 @@ static const char *cd_get_name(void *unused)
 	return T_("ReelFlow");
 }
 
-static void on_transition_stop(void *data, calldata_t *cd_)
+/* A blend is still on screen. cd->mutex held. */
+static bool blending(struct reelflow *cd)
 {
-	UNUSED_PARAMETER(cd_);
-	struct reelflow *cd = data;
-	os_atomic_set_bool(&cd->transitioning, false);
+	return cd->blend_end && os_gettime_ns() < cd->blend_end;
 }
 
 static void update_size(struct reelflow *cd)
@@ -599,9 +811,6 @@ static void *cd_create(obs_data_t *settings, obs_source_t *source)
 	update_size(cd);
 	obs_source_add_active_child(source, cd->transition);
 
-	signal_handler_connect(obs_source_get_signal_handler(cd->transition), "transition_stop", on_transition_stop,
-			       cd);
-
 	proc_handler_t *ph = obs_source_get_proc_handler(source);
 	proc_handler_add(ph, "void select_index(int index)", proc_select_index, cd);
 	proc_handler_add(ph, "void get_status(out int index, out int count, out string files)", proc_get_status, cd);
@@ -614,8 +823,6 @@ static void cd_destroy(void *data)
 {
 	struct reelflow *cd = data;
 
-	signal_handler_disconnect(obs_source_get_signal_handler(cd->transition), "transition_stop", on_transition_stop,
-				  cd);
 	obs_source_remove_active_child(cd->source, cd->transition);
 	obs_transition_clear(cd->transition);
 	obs_source_release(cd->transition);
@@ -626,10 +833,13 @@ static void cd_destroy(void *data)
 
 	free_files(cd);
 	bfree(cd->cur_path);
-	clear_fifo(cd);
+	afifo_clear(&cd->lead);
+	afifo_clear(&cd->out);
 	for (size_t ch = 0; ch < MAX_AUDIO_CHANNELS; ch++)
 		da_free(cd->mixbuf[ch]);
 	da_free(cd->tmpbuf);
+	da_free(cd->gain_in);
+	da_free(cd->gain_out);
 	pthread_mutex_destroy(&cd->mutex);
 	pthread_mutex_destroy(&cd->audio_mutex);
 	bfree(cd);
@@ -678,9 +888,12 @@ static void cd_video_tick(void *data, float seconds)
 
 	pthread_mutex_lock(&cd->mutex);
 
-	/* Audio fade-out finished? (small margin for buffered audio) */
+	/* Keep sound flowing even when no clip is sending any (a blend into a
+	 * clip without audio), and see whether a fade-out has finished. */
 	pthread_mutex_lock(&cd->audio_mutex);
-	bool fade_done = cd->a_out && os_gettime_ns() > cd->fade_end + 250000000ULL;
+	uint64_t now = os_gettime_ns();
+	pump_audio(cd, now);
+	bool fade_done = cd->a_out && (!cd->fading || now > cd->fade_end + 1000000000ULL);
 	pthread_mutex_unlock(&cd->audio_mutex);
 	if (fade_done)
 		drop_outgoing_audio(cd);
@@ -736,7 +949,7 @@ static void cd_video_tick(void *data, float seconds)
 				if (n != SIZE_MAX && n != failed)
 					select_clip(cd, n);
 			}
-		} else if (rf_clip_ready(cd->pending) && !os_atomic_load_bool(&cd->transitioning)) {
+		} else if (rf_clip_ready(cd->pending) && !blending(cd)) {
 			cd->consecutive_errors = 0;
 			show_pending(cd, cd->pending_fade);
 		}
@@ -761,7 +974,7 @@ static void cd_video_tick(void *data, float seconds)
 		goto unlock; /* nothing moves while paused */
 
 	/* Don't start another fade while one is still running. */
-	if (os_atomic_load_bool(&cd->transitioning))
+	if (blending(cd))
 		goto unlock;
 
 	const struct rf_edit *e = get_edit(cd, cd->index);
@@ -775,13 +988,12 @@ static void cd_video_tick(void *data, float seconds)
 	bool ended = state == OBS_MEDIA_STATE_ENDED;
 
 	int64_t fade = fade_for(cd, cd->index);
-	int64_t length = end - e->in_ms;
+	int64_t length = end > e->in_ms ? (int64_t)rf_edit_play_ms(e, e->in_ms, end) : 0;
 	if (length > 0 && fade > length / 2)
 		fade = length / 2; /* short clips: never fade for more than half */
 
-	/* Media time left. Slow motion stretches it, but blending a little
-	 * early only matters in slowed tails, so this is close enough. */
-	int64_t left = end > 0 ? end - time : INT64_MAX;
+	/* Playing time left: slow motion stretches it, cut pieces take none. */
+	int64_t left = end > 0 ? (time < end ? (int64_t)rf_edit_play_ms(e, time, end) : 0) : INT64_MAX;
 
 	size_t n = next_index(cd);
 	if (n == SIZE_MAX) {

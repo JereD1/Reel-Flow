@@ -24,12 +24,14 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
 extern struct obs_source_info reelflow_source_info;
 extern struct obs_source_info reelflow_clip_info;
+extern struct obs_source_info reelflow_zoom_info;
 extern void reelflow_dock_load(void);
 extern void reelflow_dock_unload(void);
 
 bool obs_module_load(void)
 {
 	obs_register_source(&reelflow_clip_info);
+	obs_register_source(&reelflow_zoom_info);
 	obs_register_source(&reelflow_source_info);
 	reelflow_dock_load();
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
